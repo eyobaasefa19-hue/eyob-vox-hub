@@ -3,7 +3,7 @@ import { createSupabaseServerClient } from "@/lib/supabaseServer";
 
 export const runtime = "nodejs";
 
-export async function GET() {
+export async function POST(request: Request) {
   const supabase = await createSupabaseServerClient();
 
   const {
@@ -18,47 +18,46 @@ export async function GET() {
     );
   }
 
-  const { data, error } = await supabase
-    .from("community_recordings")
-    .select("id, sentence_id, user_id, audio_path, status, created_at")
-    .eq("status", "pending")
-    .neq("user_id", user.id)
-    .order("created_at", { ascending: true })
-    .limit(20);
+  let body: { recordingId?: string; decision?: string };
 
-  if (error) {
+  try {
+    body = await request.json();
+  } catch {
     return NextResponse.json(
-      { error: "የሚጠብቁ ቅጂዎችን ማምጣት አልተቻለም። " + error.message },
+      { error: "የተሳሳተ መረጃ ተልኳል።" },
       { status: 400 }
     );
   }
 
-  const recordings = await Promise.all(
-    (data ?? []).map(async (recording) => {
-      const [sentenceResult, audioResult] = await Promise.all([
-        supabase
-          .from("community_sentences")
-          .select("text_content, category")
-          .eq("id", recording.sentence_id)
-          .maybeSingle(),
+  if (
+    typeof body.recordingId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      body.recordingId
+    ) ||
+    !["approved", "rejected"].includes(body.decision ?? "")
+  ) {
+    return NextResponse.json(
+      { error: "የሚፈለገው መረጃ ትክክል አይደለም።" },
+      { status: 400 }
+    );
+  }
 
-        supabase.storage
-          .from("community-recordings")
-          .createSignedUrl(recording.audio_path, 300),
-      ]);
-
-      return {
-        id: recording.id,
-        sentence: sentenceResult.data?.text_content ?? "",
-        category: sentenceResult.data?.category ?? "",
-        audioUrl: audioResult.data?.signedUrl ?? null,
-        createdAt: recording.created_at,
-      };
-    })
+  const { data, error } = await supabase.rpc(
+    "review_community_recording",
+    {
+      p_recording_id: body.recordingId,
+      p_decision: body.decision,
+    }
   );
 
-  return NextResponse.json(
-    { recordings },
-    { headers: { "Cache-Control": "no-store" } }
-  );
+  if (error) {
+    return NextResponse.json(
+      { error: "ግምገማውን ማስቀመጥ አልተቻለም። " + error.message },
+      { status: 400 }
+    );
+  }
+
+  return NextResponse.json(data, {
+    headers: { "Cache-Control": "no-store" },
+  });
 }
