@@ -10,6 +10,16 @@ type Recording = {
   createdAt: string;
 };
 
+type ReviewResult = {
+  success?: boolean;
+  decision?: "approved" | "rejected";
+  review_count?: number;
+  approvals?: number;
+  rejections?: number;
+  status?: "pending" | "approved" | "rejected";
+  points_awarded?: number;
+};
+
 export default function ValidatePage() {
   const [recordings, setRecordings] = useState<Recording[]>([]);
   const [loading, setLoading] = useState(true);
@@ -58,7 +68,9 @@ export default function ValidatePage() {
         body: JSON.stringify({ recordingId, decision }),
       });
 
-      const result = await response.json();
+      const result = (await response.json()) as ReviewResult & {
+        error?: string;
+      };
 
       if (!response.ok) {
         throw new Error(result.error || "ውሳኔውን ማስቀመጥ አልተቻለም።");
@@ -68,11 +80,19 @@ export default function ValidatePage() {
         current.filter((item) => item.id !== recordingId)
       );
 
-      setMessage(
-        decision === "approved"
-          ? "ቅጂው ጸድቋል። ለባለቤቱ 10 ነጥብ ተመዝግቧል።"
-          : "ቅጂው ተከልክሏል። ነጥብ አልተሰጠም።"
-      );
+      if (result.status === "approved") {
+        setMessage(
+          "ቅጂው በተፈለገው ድምፅ ማረጋገጫ ጸድቋል። ለባለቤቱ 10 ነጥብ ተመዝግቧል።"
+        );
+      } else if (result.status === "rejected") {
+        setMessage(
+          "ቅጂው ተከልክሏል። ለባለቤቱ ነጥብ አልተሰጠም።"
+        );
+      } else {
+        setMessage(
+          `ውሳኔህ ተመዝግቧል። እስካሁን ${result.review_count ?? 1} ግምገማ ተደርጓል፤ ተጨማሪ ገምጋሚዎች ያስፈልጋሉ። 10 ነጥብ ገና አልተሰጠም።`
+        );
+      }
     } catch (error) {
       setMessage(
         error instanceof Error ? error.message : "ስህተት ተፈጥሯል።"
@@ -106,7 +126,8 @@ export default function ValidatePage() {
           <h2 className="font-semibold">የሚጠብቁ ቅጂዎች</h2>
           <button
             onClick={() => void loadRecordings()}
-            className="rounded-lg border border-slate-700 px-3 py-2 text-sm hover:bg-slate-800"
+            disabled={loading || busyId !== null}
+            className="rounded-lg border border-slate-700 px-3 py-2 text-sm hover:bg-slate-800 disabled:opacity-40"
           >
             እንደገና ጫን
           </button>
@@ -179,7 +200,7 @@ export default function ValidatePage() {
 
         <p className="mt-8 text-center text-xs leading-5 text-slate-500">
           ቅጂውን የላከው ሰው ራሱን ማረጋገጥ አይችልም።
-          በማጽደቅ ብቻ ለቅጂው ባለቤት 10 ነጥብ ይመዘገባል።
+          ቢያንስ ሁለት ገምጋሚዎች እስኪያጸድቁ ድረስ 10 ነጥብ አይሰጥም።
         </p>
       </div>
     </main>
