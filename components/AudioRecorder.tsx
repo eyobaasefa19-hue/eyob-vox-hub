@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -27,13 +26,18 @@ export default function AudioRecorder() {
   const secondsRef = useRef(0);
 
   const clearTimer = useCallback(() => {
-    if (timerRef.current) clearInterval(timerRef.current);
-    timerRef.current = null;
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
   }, []);
 
   const clearAudio = useCallback(() => {
-    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-    audioUrlRef.current = "";
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = "";
+    }
+
     setAudioUrl("");
     setAudioBlob(null);
     secondsRef.current = 0;
@@ -41,13 +45,14 @@ export default function AudioRecorder() {
   }, []);
 
   const loadSentence = useCallback(async () => {
-    if (recording) return;
+    if (recording || loading) return;
 
     setMessage("");
     clearAudio();
 
     try {
       const supabase = createSupabaseClient();
+
       const { data, error } = await supabase
         .from("community_sentences")
         .select("id, text_content, category")
@@ -66,23 +71,34 @@ export default function AudioRecorder() {
       setSentence(data[Math.floor(Math.random() * data.length)]);
     } catch (error) {
       setMessage(
-        error instanceof Error ? error.message : "አረፍተ ነገር መጫን አልተቻለም።"
+        error instanceof Error
+          ? error.message
+          : "አረፍተ ነገር መጫን አልተቻለም።"
       );
     }
-  }, [clearAudio, recording]);
+  }, [clearAudio, loading, recording]);
 
   useEffect(() => {
     void loadSentence();
+    // Load a sentence once when the page opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
+  useEffect(() => {
     return () => {
       clearTimer();
+
       if (recorderRef.current?.state === "recording") {
         recorderRef.current.stop();
       }
+
       streamRef.current?.getTracks().forEach((track) => track.stop());
-      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+      }
     };
-  }, []); // Load once when the page opens.
+  }, [clearTimer]);
 
   function stopRecording() {
     clearTimer();
@@ -102,7 +118,10 @@ export default function AudioRecorder() {
       clearAudio();
       setMessage("");
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+      });
+
       streamRef.current = stream;
       chunksRef.current = [];
 
@@ -111,6 +130,7 @@ export default function AudioRecorder() {
         "audio/webm",
         "audio/mp4",
       ];
+
       const mimeType = supportedTypes.find((type) =>
         MediaRecorder.isTypeSupported(type)
       );
@@ -121,7 +141,9 @@ export default function AudioRecorder() {
       );
 
       recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) chunksRef.current.push(event.data);
+        if (event.data.size > 0) {
+          chunksRef.current.push(event.data);
+        }
       };
 
       recorder.onstop = () => {
@@ -183,6 +205,7 @@ export default function AudioRecorder() {
 
     try {
       const supabase = createSupabaseClient();
+
       const {
         data: { user },
         error: authError,
@@ -216,7 +239,7 @@ export default function AudioRecorder() {
 
       if (insertError) throw insertError;
 
-      setMessage("ድምፅህ ተልኳል። ሌላ ተጠቃሚ እስኪያረጋግጠው ይጠብቃል።");
+      setMessage("ድምፅህ ተልኳል። ሌላ ተጠቃሚ እስኪገመግመው ይጠብቃል።");
       clearAudio();
       await loadSentence();
     } catch (error) {
@@ -285,6 +308,7 @@ export default function AudioRecorder() {
         {audioUrl && (
           <div className="space-y-3">
             <audio controls src={audioUrl} className="w-full" />
+
             <button
               onClick={uploadRecording}
               disabled={loading || recording}
@@ -292,6 +316,7 @@ export default function AudioRecorder() {
             >
               {loading ? "በመላክ ላይ..." : "ድምፄን ላክ"}
             </button>
+
             <button
               onClick={clearAudio}
               disabled={loading}
