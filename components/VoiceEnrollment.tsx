@@ -47,6 +47,45 @@ export default function VoiceEnrollment() {
     setSeconds(0);
   }
 
+  async function selectAudioFile(file?: File) {
+    if (!file) return;
+
+    const allowedTypes = ["audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/webm"];
+    const looksLikeAudio = allowedTypes.includes(file.type) || /\.(wav|mp3|m4a|webm|ogg)$/i.test(file.name);
+    if (!looksLikeAudio) {
+      setMessage("WAV፣ MP3፣ M4A፣ OGG ወይም WEBM የድምፅ ፋይል ምረጥ።");
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      setMessage("የድምፅ ፋይሉ ከ25 MB መብለጥ የለበትም።");
+      return;
+    }
+
+    const url = URL.createObjectURL(file);
+    const audio = document.createElement("audio");
+    audio.preload = "metadata";
+    audio.onloadedmetadata = () => {
+      const duration = Math.ceil(audio.duration);
+      if (!Number.isFinite(duration) || duration < 1 || duration > 600) {
+        URL.revokeObjectURL(url);
+        setMessage("የድምፅ ፋይሉ ከ1 እስከ 600 ሰከንድ መሆን አለበት።");
+        return;
+      }
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = url;
+      setBlob(file);
+      setAudioUrl(url);
+      setSeconds(duration);
+      setRecording(false);
+      setMessage("የድምፅ ፋይሉ ተጨምሯል። ከመላክህ በፊት አዳምጠው።");
+    };
+    audio.onerror = () => {
+      URL.revokeObjectURL(url);
+      setMessage("የድምፅ ፋይሉን ማንበብ አልተቻለም። ሌላ ፋይል ሞክር።");
+    };
+    audio.src = url;
+  }
+
   async function startRecording() {
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
       setMessage("ይህ አሳሽ የድምፅ ቅጂን አይደግፍም። Chrome ተጠቀም።");
@@ -192,7 +231,18 @@ export default function VoiceEnrollment() {
         profileId = data.id;
       }
 
-      const extension = blob.type.includes("mp4") ? "m4a" : "webm";
+      const fileName = blob instanceof File ? blob.name : "";
+      const extension = fileName.includes(".")
+        ? fileName.split(".").pop()!.toLowerCase()
+        : blob.type.includes("wav")
+          ? "wav"
+          : blob.type.includes("mpeg")
+            ? "mp3"
+            : blob.type.includes("mp4")
+              ? "m4a"
+              : blob.type.includes("ogg")
+                ? "ogg"
+                : "webm";
       uploadedPath = `${user.id}/${profileId}/${crypto.randomUUID()}.${extension}`;
 
       const { error: uploadError } = await supabase.storage
@@ -263,6 +313,22 @@ export default function VoiceEnrollment() {
           className="w-full rounded-xl border p-3 leading-8"
           placeholder="ለምሳሌ፦ ዛሬ ጥሩ ቀን ነው።"
         />
+      </div>
+
+      <div className="rounded-xl border border-teal-200 bg-teal-50 p-4">
+        <label className="mb-2 block font-bold text-teal-900">
+          ወይም ከስልክህ የተቀዳ ድምፅ ፋይል ምረጥ
+        </label>
+        <input
+          type="file"
+          accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm"
+          disabled={loading || recording}
+          onChange={(e) => selectAudioFile(e.target.files?.[0])}
+          className="w-full rounded-xl border bg-white p-3 text-sm"
+        />
+        <p className="mt-2 text-xs leading-5 text-gray-600">
+          WAV፣ MP3፣ M4A፣ OGG ወይም WEBM፤ ከ25 MB በታች፣ ከ1 እስከ 600 ሰከንድ።
+        </p>
       </div>
 
       <div className="rounded-xl bg-teal-50 p-4 text-center">
