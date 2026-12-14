@@ -20,7 +20,8 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, sans-serif;
+  font-family: "Noto Sans Ethiopic", "Abyssinica SIL", "Nyala", system-ui, Arial, sans-serif;
+  padding-bottom: 5rem;
 }
 
 button,

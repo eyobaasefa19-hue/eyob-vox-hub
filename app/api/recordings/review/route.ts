@@ -51,10 +51,15 @@ export async function POST(request: Request) {
   );
 
   if (error) {
-    return NextResponse.json(
-      { error: "ግምገማውን ማስቀመጥ አልተቻለም። " + error.message },
-      { status: 400 }
-    );
+    const m = error.message ?? "";
+    let message = "ግምገማውን ማስቀመጥ አልተቻለም።";
+    if (m.includes("already reviewed")) message = "ይህን ቅጂ ቀድሞ ገምግመሃል።";
+    else if (m.includes("own recording")) message = "የራስህን ቅጂ መገምገም አትችልም።";
+    else if (m.includes("no longer pending") || m.includes("review limit"))
+      message = "የዚህ ቅጂ ግምገማ ተጠናቅቋል።";
+    else if (m.includes("not found")) message = "ቅጂው አልተገኘም።";
+
+    return NextResponse.json({ error: message }, { status: 400 });
   }
 
   return NextResponse.json(data, {

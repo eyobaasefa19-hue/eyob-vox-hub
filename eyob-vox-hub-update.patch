@@ -1,0 +1,1851 @@
+diff --git a/.env.local.example b/.env.local.example
+index 51a1fb2..26438f3 100644
+--- a/.env.local.example
++++ b/.env.local.example
+@@ -1,3 +1,6 @@
+-
+ NEXT_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT_ID.supabase.co
+ NEXT_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY
++
++# Your own OmniVoice inference server (see inference/README_AM.md)
++TTS_SERVICE_URL=https://YOUR-INFERENCE-SERVER
++TTS_SERVICE_TOKEN=LONG_RANDOM_SECRET
+diff --git a/app/api/recordings/review-queue/route.ts b/app/api/recordings/review-queue/route.ts
+index beef521..842d486 100644
+--- a/app/api/recordings/review-queue/route.ts
++++ b/app/api/recordings/review-queue/route.ts
+@@ -18,44 +18,80 @@ export async function GET() {
+     );
+   }
+ 
+-  const { data, error } = await supabase
++  // Recordings this reviewer already judged must not be shown again.
++  const { data: mine, error: mineError } = await supabase
++    .from("community_recording_reviews")
++    .select("recording_id")
++    .eq("reviewer_id", user.id);
++
++  if (mineError) {
++    return NextResponse.json(
++      { error: "የግምገማ ታሪክህን ማንበብ አልተቻለም።" },
++      { status: 500 }
++    );
++  }
++
++  const reviewedIds = (mine ?? []).map((r) => r.recording_id);
++
++  let query = supabase
+     .from("community_recordings")
+-    .select("id, sentence_id, user_id, audio_path, status, created_at")
++    .select("id, sentence_id, audio_path, created_at")
+     .eq("status", "pending")
+     .neq("user_id", user.id)
+     .order("created_at", { ascending: true })
+     .limit(20);
+ 
++  if (reviewedIds.length > 0) {
++    query = query.not("id", "in", `(${reviewedIds.join(",")})`);
++  }
++
++  const { data, error } = await query;
++
+   if (error) {
+     return NextResponse.json(
+-      { error: "የሚጠብቁ ቅጂዎችን ማምጣት አልተቻለም። " + error.message },
+-      { status: 400 }
++      { error: "የሚጠብቁ ቅጂዎችን ማምጣት አልተቻለም።" },
++      { status: 500 }
+     );
+   }
+ 
+-  const recordings = await Promise.all(
+-    (data ?? []).map(async (recording) => {
+-      const [sentenceResult, audioResult] = await Promise.all([
+-        supabase
+-          .from("community_sentences")
+-          .select("text_content, category")
+-          .eq("id", recording.sentence_id)
+-          .maybeSingle(),
+-
+-        supabase.storage
+-          .from("community-recordings")
+-          .createSignedUrl(recording.audio_path, 300),
+-      ]);
+-
+-      return {
+-        id: recording.id,
+-        sentence: sentenceResult.data?.text_content ?? "",
+-        category: sentenceResult.data?.category ?? "",
+-        audioUrl: audioResult.data?.signedUrl ?? null,
+-        createdAt: recording.created_at,
+-      };
+-    })
++  const rows = data ?? [];
++
++  if (rows.length === 0) {
++    return NextResponse.json(
++      { recordings: [] },
++      { headers: { "Cache-Control": "no-store" } }
++    );
++  }
++
++  const sentenceIds = [...new Set(rows.map((r) => r.sentence_id))];
++
++  const [sentencesResult, signedResult] = await Promise.all([
++    supabase
++      .from("community_sentences")
++      .select("id, text_content, category")
++      .in("id", sentenceIds),
++    supabase.storage
++      .from("community-recordings")
++      .createSignedUrls(
++        rows.map((r) => r.audio_path),
++        300
++      ),
++  ]);
++
++  const sentenceById = new Map(
++    (sentencesResult.data ?? []).map((s) => [s.id, s])
+   );
++  const urlByPath = new Map(
++    (signedResult.data ?? []).map((s) => [s.path, s.signedUrl])
++  );
++
++  const recordings = rows.map((row) => ({
++    id: row.id,
++    sentence: sentenceById.get(row.sentence_id)?.text_content ?? "",
++    category: sentenceById.get(row.sentence_id)?.category ?? "",
++    audioUrl: urlByPath.get(row.audio_path) ?? null,
++    createdAt: row.created_at,
++  }));
+ 
+   return NextResponse.json(
+     { recordings },
+diff --git a/app/api/recordings/review/route.ts b/app/api/recordings/review/route.ts
+index ee74575..3bbed81 100644
+--- a/app/api/recordings/review/route.ts
++++ b/app/api/recordings/review/route.ts
+@@ -51,10 +51,15 @@ export async function POST(request: Request) {
+   );
+ 
+   if (error) {
+-    return NextResponse.json(
+-      { error: "ግምገማውን ማስቀመጥ አልተቻለም። " + error.message },
+-      { status: 400 }
+-    );
++    const m = error.message ?? "";
++    let message = "ግምገማውን ማስቀመጥ አልተቻለም።";
++    if (m.includes("already reviewed")) message = "ይህን ቅጂ ቀድሞ ገምግመሃል።";
++    else if (m.includes("own recording")) message = "የራስህን ቅጂ መገምገም አትችልም።";
++    else if (m.includes("no longer pending") || m.includes("review limit"))
++      message = "የዚህ ቅጂ ግምገማ ተጠናቅቋል።";
++    else if (m.includes("not found")) message = "ቅጂው አልተገኘም።";
++
++    return NextResponse.json({ error: message }, { status: 400 });
+   }
+ 
+   return NextResponse.json(data, {
+diff --git a/app/api/tts/route.ts b/app/api/tts/route.ts
+index d791c12..f38d340 100644
+--- a/app/api/tts/route.ts
++++ b/app/api/tts/route.ts
+@@ -1,175 +1,172 @@
+-
+-import { createServerClient } from "@supabase/ssr";
+-import { cookies } from "next/headers";
+ import { NextResponse } from "next/server";
++import { createSupabaseServerClient } from "@/lib/supabaseServer";
++
++export const runtime = "nodejs";
++export const maxDuration = 60;
+ 
+-const ALLOWED_VOICES = [
+-  "am-hamen",
+-  "am-yohanes-calm",
+-  "am-tesfa",
+-  "am-muaz",
+-  "am-roba",
+-  "am-nejat",
+-];
++// Vercel limits a function response to ~4.5 MB. 800 Amharic characters is
++// roughly one minute of 24 kHz WAV audio, which stays below that limit.
++const MAX_CHARS = 800;
++const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
++const WINDOW_MINUTES = 10;
++const MAX_REQUESTS_PER_WINDOW = 10;
++
++function fail(message: string, status: number) {
++  return NextResponse.json({ error: message }, { status });
++}
+ 
+ export async function POST(request: Request) {
+-  try {
+-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+-    const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+-    const addisApiKey = process.env.ADDIS_API_KEY;
+-
+-    if (!supabaseUrl || !supabaseKey || !addisApiKey) {
+-      return NextResponse.json(
+-        { error: "የአገልግሎት ቅንብሮች አልተሟሉም።" },
+-        { status: 500 }
+-      );
+-    }
++  const serviceUrl = process.env.TTS_SERVICE_URL;
++  const serviceToken = process.env.TTS_SERVICE_TOKEN;
+ 
+-    const cookieStore = await cookies();
+-
+-    const supabase = createServerClient(
+-      supabaseUrl,
+-      supabaseKey,
+-      {
+-        cookies: {
+-          getAll() {
+-            return cookieStore.getAll();
+-          },
+-          setAll(cookiesToSet) {
+-            try {
+-              cookiesToSet.forEach(({ name, value, options }) => {
+-                cookieStore.set(name, value, options);
+-              });
+-            } catch {
+-              // Cookie updates may be unavailable in this context.
+-            }
+-          },
+-        },
+-      }
+-    );
++  if (!serviceUrl || !serviceToken || !serviceUrl.startsWith("https://")) {
++    return fail("የድምፅ አገልግሎቱ ገና አልተዘጋጀም።", 503);
++  }
+ 
+-    const {
+-      data: { user },
+-      error: authError,
+-    } = await supabase.auth.getUser();
++  const supabase = await createSupabaseServerClient();
+ 
+-    if (authError || !user) {
+-      return NextResponse.json(
+-        { error: "መጀመሪያ ወደ መለያህ ግባ።" },
+-        { status: 401 }
+-      );
+-    }
++  const {
++    data: { user },
++    error: authError,
++  } = await supabase.auth.getUser();
+ 
+-    let body: { text?: unknown; voiceId?: unknown };
++  if (authError || !user) {
++    return fail("መጀመሪያ ወደ መለያህ ግባ።", 401);
++  }
+ 
+-    try {
+-      body = await request.json();
+-    } catch {
+-      return NextResponse.json(
+-        { error: "የተላከው መረጃ ትክክል አይደለም።" },
+-        { status: 400 }
+-      );
+-    }
++  let body: { text?: unknown; voice?: unknown };
++  try {
++    body = await request.json();
++  } catch {
++    return fail("የተላከው መረጃ ትክክል አይደለም።", 400);
++  }
+ 
+-    const text = typeof body.text === "string" ? body.text.trim() : "";
+-    const voiceId =
+-      typeof body.voiceId === "string" ? body.voiceId : "am-hamen";
++  const text = typeof body.text === "string" ? body.text.trim() : "";
++  const useMyVoice = body.voice === "my-voice";
+ 
+-    if (!text) {
+-      return NextResponse.json(
+-        { error: "እባክህ የአማርኛ ጽሑፍ አስገባ።" },
+-        { status: 400 }
+-      );
+-    }
++  if (!text) return fail("እባክህ የአማርኛ ጽሑፍ አስገባ።", 400);
++  if (text.length > MAX_CHARS) {
++    return fail(`ጽሑፉ ከ${MAX_CHARS} ቁምፊዎች መብለጥ የለበትም።`, 400);
++  }
+ 
+-    if (text.length > 3000) {
+-      return NextResponse.json(
+-        { error: "ጽሑፉ ከ3000 ቁምፊዎች መብለጥ የለበትም።" },
+-        { status: 400 }
+-      );
+-    }
++  // Rate limit: count this user's recent requests.
++  const since = new Date(
++    Date.now() - WINDOW_MINUTES * 60 * 1000
++  ).toISOString();
+ 
+-    if (!ALLOWED_VOICES.includes(voiceId)) {
+-      return NextResponse.json(
+-        { error: "የተመረጠው ድምፅ አይደገፍም።" },
+-        { status: 400 }
+-      );
+-    }
++  const { count, error: countError } = await supabase
++    .from("tts_requests")
++    .select("id", { count: "exact", head: true })
++    .eq("user_id", user.id)
++    .gte("created_at", since);
++
++  if (countError) return fail("ጥያቄውን ማረጋገጥ አልተቻለም።", 500);
++
++  if ((count ?? 0) >= MAX_REQUESTS_PER_WINDOW) {
++    return fail("ብዙ ጥያቄ ልከሃል። ጥቂት ደቂቃ ቆይተህ እንደገና ሞክር።", 429);
++  }
+ 
+-    const controller = new AbortController();
+-    const timeout = setTimeout(() => controller.abort(), 30000);
+-
+-    let providerResponse: Response;
+-
+-    try {
+-      providerResponse = await fetch(
+-        "https://api.addisassistant.com/api/v1/voice/generations",
+-        {
+-          method: "POST",
+-          headers: {
+-            "x-api-key": addisApiKey,
+-            "Content-Type": "application/json",
+-          },
+-          body: JSON.stringify({
+-            text,
+-            voice_id: voiceId,
+-            language: "am",
+-            output_format: "mp3_44100",
+-            client_request_id: crypto.randomUUID(),
+-          }),
+-          cache: "no-store",
+-          signal: controller.signal,
+-        }
+-      );
+-    } finally {
+-      clearTimeout(timeout);
++  const form = new FormData();
++  form.append("text", text);
++
++  if (useMyVoice) {
++    // RLS guarantees we can only read this user's own profile and samples.
++    const { data: profile, error: profileError } = await supabase
++      .from("voice_profiles")
++      .select("id, consent_to_voice_cloning")
++      .eq("user_id", user.id)
++      .maybeSingle();
++
++    if (profileError) return fail("የድምፅ መገለጫህን ማንበብ አልተቻለም።", 500);
++    if (!profile) return fail("መጀመሪያ ድምፅህን አስመዝግብ።", 400);
++    if (!profile.consent_to_voice_cloning) {
++      return fail("ድምፅህ እንዲባዛ ፈቃድ አልሰጠህም።", 403);
+     }
+ 
+-    let result: any;
++    const { data: samples, error: samplesError } = await supabase
++      .from("voice_training_samples")
++      .select("audio_path, transcript, duration_seconds")
++      .eq("voice_profile_id", profile.id)
++      .order("created_at", { ascending: false })
++      .limit(10);
+ 
+-    try {
+-      result = await providerResponse.json();
+-    } catch {
+-      return NextResponse.json(
+-        { error: "ከድምፅ አቅራቢው ትክክለኛ ምላሽ አልተገኘም።" },
+-        { status: 502 }
+-      );
++    if (samplesError || !samples?.length) {
++      return fail("ለድምፅህ ናሙና አልተገኘም። መጀመሪያ ናሙና ላክ።", 400);
+     }
+ 
+-    if (!providerResponse.ok) {
+-      return NextResponse.json(
+-        {
+-          error:
+-            result?.error?.message ||
+-            result?.message ||
+-            "ድምፅ ማመንጨት አልተሳካም።",
+-        },
+-        { status: 502 }
+-      );
++    // Best reference: a clip of 3-15 seconds; otherwise the shortest one.
++    const good = samples.filter(
++      (s) =>
++        typeof s.duration_seconds === "number" &&
++        s.duration_seconds >= 3 &&
++        s.duration_seconds <= 15
++    );
++    const sample =
++      good[0] ??
++      [...samples].sort(
++        (a, b) => (a.duration_seconds ?? 999) - (b.duration_seconds ?? 999)
++      )[0];
++
++    const { data: file, error: downloadError } = await supabase.storage
++      .from("voice-training-samples")
++      .download(sample.audio_path);
++
++    if (downloadError || !file) {
++      return fail("የድምፅ ናሙናህን ማምጣት አልተቻለም።", 500);
+     }
+ 
+-    const audioUrl = result?.data?.audio_url;
++    form.append("ref_text", sample.transcript);
++    form.append("ref_audio", file, "reference");
++  }
++
++  // Log before generating so failed/abusive calls also count.
++  const { error: logError } = await supabase.from("tts_requests").insert({
++    kind: useMyVoice ? "clone" : "preset",
++    char_count: text.length,
++  });
++  if (logError) return fail("ጥያቄውን መመዝገብ አልተቻለም።", 500);
+ 
+-    if (
+-      typeof audioUrl !== "string" ||
+-      !audioUrl.startsWith("https://")
+-    ) {
+-      return NextResponse.json(
+-        { error: "የድምፅ ፋይሉ አልተገኘም።" },
+-        { status: 502 }
+-      );
+-    }
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(), 55_000);
+ 
+-    return NextResponse.json({
+-      audioUrl,
+-      clipId: result?.data?.id ?? null,
++  let response: Response;
++  try {
++    response = await fetch(`${serviceUrl.replace(/\/$/, "")}/v1/tts`, {
++      method: "POST",
++      headers: {
++        Authorization: `Bearer ${serviceToken}`,
++        "ngrok-skip-browser-warning": "1",
++      },
++      body: form,
++      cache: "no-store",
++      signal: controller.signal,
+     });
+   } catch (error) {
+-    const message =
+-      error instanceof Error && error.name === "AbortError"
++    const timedOut = error instanceof Error && error.name === "AbortError";
++    return fail(
++      timedOut
+         ? "የድምፅ ጥያቄው ብዙ ጊዜ ወስዷል። እንደገና ሞክር።"
+-        : "የድምፅ ማመንጫ ጥያቄው አልተሳካም። እንደገና ሞክር።";
++        : "የድምፅ አገልጋዩን ማግኘት አልተቻለም።",
++      timedOut ? 504 : 502
++    );
++  } finally {
++    clearTimeout(timer);
++  }
+ 
+-    return NextResponse.json({ error: message }, { status: 500 });
++  if (!response.ok) {
++    return fail("ድምፅ ማመንጨት አልተሳካም። እንደገና ሞክር።", 502);
+   }
++
++  const audio = await response.arrayBuffer();
++
++  if (audio.byteLength === 0 || audio.byteLength > MAX_AUDIO_BYTES) {
++    return fail("የተመረተው ድምፅ ትክክል አይደለም። ጽሑፉን አሳጥረህ ሞክር።", 502);
++  }
++
++  return new Response(audio, {
++    headers: {
++      "Content-Type": "audio/wav",
++      "Cache-Control": "no-store",
++    },
++  });
+ }
+diff --git a/app/globals.css b/app/globals.css
+index 1a73347..0ed9f04 100644
+--- a/app/globals.css
++++ b/app/globals.css
+@@ -20,7 +20,8 @@ body {
+   margin: 0;
+   background: var(--background);
+   color: var(--foreground);
+-  font-family: Arial, sans-serif;
++  font-family: "Noto Sans Ethiopic", "Abyssinica SIL", "Nyala", system-ui, Arial, sans-serif;
++  padding-bottom: 5rem;
+ }
+ 
+ button,
+diff --git a/app/layout.tsx b/app/layout.tsx
+index b92cc57..ad53333 100644
+--- a/app/layout.tsx
++++ b/app/layout.tsx
+@@ -1,6 +1,7 @@
+ 
+ import type { Metadata } from "next";
+ import "./globals.css";
++import NavBar from "@/components/NavBar";
+ 
+ export const metadata: Metadata = {
+   title: "Amharic Voice Corpus Hub",
+@@ -17,6 +18,7 @@ export default function RootLayout({
+     <html lang="am">
+       <body className="amharic-text">
+         {children}
++        <NavBar />
+       </body>
+     </html>
+   );
+diff --git a/app/page.tsx b/app/page.tsx
+index 1beb1af..1390a84 100644
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -33,6 +33,20 @@ export default function HomePage() {
+             🎙️ የራሴን ድምፅ ቅረጽ
+           </Link>
+ 
++          <Link
++            href="/validate"
++            className="rounded-xl border border-teal-700 px-6 py-4 font-bold text-teal-800"
++          >
++            ✅ የሌሎችን ቅጂ አረጋግጥ
++          </Link>
++
++          <Link
++            href="/voices"
++            className="rounded-xl border border-teal-700 px-6 py-4 font-bold text-teal-800"
++          >
++            🎧 ድምፄና ፈቃዶቼ
++          </Link>
++
+           <Link
+             href="/login"
+             className="rounded-xl border border-gray-300 px-6 py-4 font-bold text-gray-700"
+diff --git a/app/profile/page.tsx b/app/profile/page.tsx
+new file mode 100644
+index 0000000..c4dfcb9
+--- /dev/null
++++ b/app/profile/page.tsx
+@@ -0,0 +1,163 @@
++"use client";
++
++import Link from "next/link";
++import { useRouter } from "next/navigation";
++import { useEffect, useState } from "react";
++import { createSupabaseClient } from "@/lib/supabaseClient";
++
++type MyRecording = {
++  id: string;
++  status: string;
++  created_at: string;
++  community_sentences: { text_content: string } | { text_content: string }[] | null;
++};
++
++function sentenceText(r: MyRecording) {
++  const s = r.community_sentences;
++  if (!s) return "";
++  return Array.isArray(s) ? (s[0]?.text_content ?? "") : s.text_content;
++}
++
++const statusText: Record<string, string> = {
++  pending: "ግምገማ በመጠበቅ ላይ",
++  approved: "ጸድቋል",
++  rejected: "ተከልክሏል",
++};
++
++export default function ProfilePage() {
++  const router = useRouter();
++  const [email, setEmail] = useState("");
++  const [points, setPoints] = useState(0);
++  const [reviewCount, setReviewCount] = useState(0);
++  const [recordings, setRecordings] = useState<MyRecording[]>([]);
++  const [loading, setLoading] = useState(true);
++  const [message, setMessage] = useState("");
++
++  useEffect(() => {
++    let active = true;
++
++    async function load() {
++      try {
++        const supabase = createSupabaseClient();
++        const {
++          data: { user },
++        } = await supabase.auth.getUser();
++
++        if (!user) {
++          if (active) setMessage("መገለጫህን ለማየት መጀመሪያ ግባ።");
++          return;
++        }
++
++        const [ledger, recs, reviews] = await Promise.all([
++          supabase.from("community_points_ledger").select("points"),
++          supabase
++            .from("community_recordings")
++            .select("id, status, created_at, community_sentences(text_content)")
++            .eq("user_id", user.id)
++            .order("created_at", { ascending: false })
++            .limit(50),
++          supabase
++            .from("community_recording_reviews")
++            .select("id", { count: "exact", head: true }),
++        ]);
++
++        if (ledger.error || recs.error || reviews.error) {
++          throw new Error("load failed");
++        }
++
++        if (!active) return;
++
++        setEmail(user.email ?? "");
++        setPoints(
++          (ledger.data ?? []).reduce((sum, row) => sum + row.points, 0)
++        );
++        setRecordings((recs.data ?? []) as unknown as MyRecording[]);
++        setReviewCount(reviews.count ?? 0);
++      } catch {
++        if (active) setMessage("መረጃውን መጫን አልተቻለም።");
++      } finally {
++        if (active) setLoading(false);
++      }
++    }
++
++    void load();
++    return () => {
++      active = false;
++    };
++  }, []);
++
++  async function signOut() {
++    const supabase = createSupabaseClient();
++    await supabase.auth.signOut();
++    router.push("/login");
++    router.refresh();
++  }
++
++  return (
++    <main className="min-h-screen px-4 py-8">
++      <div className="mx-auto max-w-xl">
++        <header className="my-7 text-center">
++          <div className="mb-3 text-5xl">👤</div>
++          <h1 className="text-2xl font-bold text-teal-800">የእኔ መገለጫ</h1>
++          {email && <p className="mt-2 break-all text-sm text-gray-600">{email}</p>}
++        </header>
++
++        {loading && <p className="py-8 text-center">በመጫን ላይ...</p>}
++
++        {message && (
++          <div className="rounded-xl bg-gray-100 p-5 text-center">
++            <p>{message}</p>
++            <Link href="/login" className="mt-3 block font-bold text-teal-800 underline">
++              ወደ መግቢያ ሂድ
++            </Link>
++          </div>
++        )}
++
++        {!loading && !message && (
++          <>
++            <div className="grid grid-cols-2 gap-3">
++              <div className="rounded-xl bg-white p-5 text-center shadow">
++                <p className="text-3xl font-bold text-teal-800">{points}</p>
++                <p className="mt-1 text-sm text-gray-600">ጠቅላላ ነጥብ</p>
++              </div>
++              <div className="rounded-xl bg-white p-5 text-center shadow">
++                <p className="text-3xl font-bold text-teal-800">{reviewCount}</p>
++                <p className="mt-1 text-sm text-gray-600">የገመገምኳቸው</p>
++              </div>
++            </div>
++
++            <h2 className="mb-3 mt-8 font-bold">የላክኋቸው ቅጂዎች</h2>
++
++            {recordings.length === 0 ? (
++              <p className="rounded-xl bg-gray-100 p-5 text-center text-sm">
++                ገና ቅጂ አልላክህም።{" "}
++                <Link href="/record" className="font-bold text-teal-800 underline">
++                  አሁን ቅረጽ
++                </Link>
++              </p>
++            ) : (
++              <ul className="space-y-3">
++                {recordings.map((r) => (
++                  <li key={r.id} className="rounded-xl bg-white p-4 shadow-sm">
++                    <p className="leading-7">{sentenceText(r)}</p>
++                    <p className="mt-2 text-xs text-gray-500">
++                      {statusText[r.status] ?? r.status} ·{" "}
++                      {new Date(r.created_at).toLocaleDateString("am-ET")}
++                    </p>
++                  </li>
++                ))}
++              </ul>
++            )}
++
++            <button
++              onClick={() => void signOut()}
++              className="mt-8 w-full rounded-xl border border-gray-300 p-3 font-semibold text-gray-700"
++            >
++              ውጣ
++            </button>
++          </>
++        )}
++      </div>
++    </main>
++  );
++}
+diff --git a/app/voices/page.tsx b/app/voices/page.tsx
+index 6068b79..c6c4526 100644
+--- a/app/voices/page.tsx
++++ b/app/voices/page.tsx
+@@ -1,8 +1,7 @@
+-
+ "use client";
+ 
+ import Link from "next/link";
+-import { useEffect, useState } from "react";
++import { useCallback, useEffect, useState } from "react";
+ import { createSupabaseClient } from "@/lib/supabaseClient";
+ 
+ type VoiceProfile = {
+@@ -10,94 +9,159 @@ type VoiceProfile = {
+   display_name: string;
+   status: string;
+   created_at: string;
++  consent_to_voice_cloning: boolean;
++  allow_public_use: boolean;
+ };
+ 
++function statusLabel(status: string) {
++  switch (status) {
++    case "collecting":
++      return "ናሙና በመሰብሰብ ላይ";
++    case "ready":
++      return "ለስልጠና ዝግጁ";
++    case "training":
++      return "በስልጠና ላይ";
++    case "available":
++      return "ለመጠቀም ዝግጁ";
++    case "rejected":
++      return "አልተፈቀደም";
++    default:
++      return "ያልታወቀ ሁኔታ";
++  }
++}
++
+ export default function VoicesPage() {
+   const [voices, setVoices] = useState<VoiceProfile[]>([]);
+   const [loading, setLoading] = useState(true);
++  const [busyId, setBusyId] = useState<string | null>(null);
+   const [message, setMessage] = useState("");
+ 
+-  useEffect(() => {
+-    let active = true;
+-
+-    async function loadVoices() {
+-      try {
+-        const supabase = createSupabaseClient();
+-
+-        const {
+-          data: { user },
+-          error: authError,
+-        } = await supabase.auth.getUser();
+-
+-        if (authError) throw authError;
+-
+-        if (!user) {
+-          if (active) {
+-            setMessage("የራስህን ድምፅ ለማየት መጀመሪያ ግባ።");
+-          }
+-          return;
+-        }
+-
+-        const { data, error } = await supabase
+-          .from("voice_profiles")
+-          .select("id, display_name, status, created_at")
+-          .eq("user_id", user.id)
+-          .order("created_at", { ascending: false });
+-
+-        if (error) throw error;
+-
+-        if (active) setVoices(data ?? []);
+-      } catch (error) {
+-        if (active) {
+-          setMessage(
+-            error instanceof Error
+-              ? error.message
+-              : "የድምፅ መረጃ መጫን አልተቻለም።"
+-          );
+-        }
+-      } finally {
+-        if (active) setLoading(false);
++  const loadVoices = useCallback(async () => {
++    try {
++      const supabase = createSupabaseClient();
++
++      const {
++        data: { user },
++        error: authError,
++      } = await supabase.auth.getUser();
++
++      if (authError) throw authError;
++
++      if (!user) {
++        setMessage("የራስህን ድምፅ ለማየት መጀመሪያ ግባ።");
++        return;
+       }
++
++      const { data, error } = await supabase
++        .from("voice_profiles")
++        .select(
++          "id, display_name, status, created_at, consent_to_voice_cloning, allow_public_use"
++        )
++        .eq("user_id", user.id)
++        .order("created_at", { ascending: false });
++
++      if (error) throw error;
++
++      setVoices(data ?? []);
++    } catch {
++      setMessage("የድምፅ መረጃ መጫን አልተቻለም።");
++    } finally {
++      setLoading(false);
+     }
++  }, []);
+ 
+-    loadVoices();
++  useEffect(() => {
++    void loadVoices();
++  }, [loadVoices]);
++
++  async function updateConsent(
++    voice: VoiceProfile,
++    changes: { consent?: boolean; publicUse?: boolean }
++  ) {
++    setBusyId(voice.id);
++    setMessage("");
++
++    const consent = changes.consent ?? voice.consent_to_voice_cloning;
++    // Public use is only possible while cloning consent is on.
++    const publicUse = consent
++      ? (changes.publicUse ?? voice.allow_public_use)
++      : false;
++
++    try {
++      const supabase = createSupabaseClient();
++
++      const { error } = await supabase
++        .from("voice_profiles")
++        .update({
++          consent_to_voice_cloning: consent,
++          consent_at: consent ? new Date().toISOString() : null,
++          allow_public_use: publicUse,
++        })
++        .eq("id", voice.id);
++
++      if (error) throw error;
++
++      setMessage("ቅንብርህ ተቀምጧል።");
++      await loadVoices();
++    } catch {
++      setMessage("ቅንብሩን ማስቀመጥ አልተቻለም።");
++    } finally {
++      setBusyId(null);
++    }
++  }
+ 
+-    return () => {
+-      active = false;
+-    };
+-  }, []);
++  async function deleteVoice(voice: VoiceProfile) {
++    const sure = window.confirm(
++      "ድምፅህና ሁሉም ናሙናዎችህ ለዘላለም ይሰረዛሉ። እርግጠኛ ነህ?"
++    );
++    if (!sure) return;
+ 
+-  function statusLabel(status: string) {
+-    switch (status) {
+-      case "collecting":
+-        return "ናሙና በመሰብሰብ ላይ";
+-      case "ready":
+-        return "ለስልጠና ዝግጁ";
+-      case "training":
+-        return "በስልጠና ላይ";
+-      case "available":
+-        return "ለመጠቀም ዝግጁ";
+-      case "rejected":
+-        return "አልተፈቀደም";
+-      default:
+-        return "ያልታወቀ ሁኔታ";
++    setBusyId(voice.id);
++    setMessage("");
++
++    try {
++      const supabase = createSupabaseClient();
++
++      const { data: samples, error: samplesError } = await supabase
++        .from("voice_training_samples")
++        .select("audio_path")
++        .eq("voice_profile_id", voice.id);
++
++      if (samplesError) throw samplesError;
++
++      const paths = (samples ?? []).map((s) => s.audio_path);
++
++      if (paths.length > 0) {
++        const { error: removeError } = await supabase.storage
++          .from("voice-training-samples")
++          .remove(paths);
++        if (removeError) throw removeError;
++      }
++
++      const { error } = await supabase
++        .from("voice_profiles")
++        .delete()
++        .eq("id", voice.id);
++
++      if (error) throw error;
++
++      setMessage("ድምፅህና ናሙናዎችህ ተሰርዘዋል።");
++      await loadVoices();
++    } catch {
++      setMessage("መሰረዝ አልተቻለም። እንደገና ሞክር።");
++    } finally {
++      setBusyId(null);
+     }
+   }
+ 
+   return (
+     <main className="min-h-screen px-4 py-8">
+       <div className="mx-auto max-w-xl">
+-        <Link href="/" className="text-teal-800 underline">
+-          ← ወደ መነሻ ገጽ
+-        </Link>
+-
+         <header className="my-7 text-center">
+           <div className="mb-3 text-5xl">🎧</div>
+-          <h1 className="text-2xl font-bold text-teal-800">
+-            የድምፅ ማዕከል
+-          </h1>
++          <h1 className="text-2xl font-bold text-teal-800">የድምፅ ማዕከል</h1>
+           <p className="mt-3 text-gray-600">
+-            የተመዘገቡ ድምፆችንና የስልጠና ሁኔታን ተመልከት።
++            የተመዘገበ ድምፅህንና የፈቃድ ቅንብሮችህን እዚህ ተቆጣጠር።
+           </p>
+         </header>
+ 
+@@ -105,12 +169,10 @@ export default function VoicesPage() {
+           href="/voices/enroll"
+           className="mb-6 block rounded-xl bg-teal-700 p-4 text-center font-bold text-white"
+         >
+-          + አዲስ ድምፅ አስመዝግብ
++          + ድምፅ አስመዝግብ / ናሙና ጨምር
+         </Link>
+ 
+-        {loading && (
+-          <p className="py-8 text-center">በመጫን ላይ...</p>
+-        )}
++        {loading && <p className="py-8 text-center">በመጫን ላይ...</p>}
+ 
+         {!loading && voices.length === 0 && !message && (
+           <div className="rounded-xl bg-gray-100 p-6 text-center">
+@@ -121,7 +183,7 @@ export default function VoicesPage() {
+           </div>
+         )}
+ 
+-        <div className="space-y-3">
++        <div className="space-y-4">
+           {voices.map((voice) => (
+             <article
+               key={voice.id}
+@@ -142,6 +204,42 @@ export default function VoicesPage() {
+                   {statusLabel(voice.status)}
+                 </span>
+               </div>
++
++              <label className="mt-4 flex items-start gap-3 text-sm leading-6">
++                <input
++                  type="checkbox"
++                  disabled={busyId === voice.id}
++                  checked={voice.consent_to_voice_cloning}
++                  onChange={(e) =>
++                    void updateConsent(voice, { consent: e.target.checked })
++                  }
++                  className="mt-1"
++                />
++                <span>ድምፄ እንዲባዛ (Voice Cloning) እፈቅዳለሁ።</span>
++              </label>
++
++              <label className="mt-3 flex items-start gap-3 text-sm leading-6">
++                <input
++                  type="checkbox"
++                  disabled={
++                    busyId === voice.id || !voice.consent_to_voice_cloning
++                  }
++                  checked={voice.allow_public_use}
++                  onChange={(e) =>
++                    void updateConsent(voice, { publicUse: e.target.checked })
++                  }
++                  className="mt-1"
++                />
++                <span>ለሌሎች ተጠቃሚዎች እንዲታይና እንዲመረጥ እፈቅዳለሁ።</span>
++              </label>
++
++              <button
++                onClick={() => void deleteVoice(voice)}
++                disabled={busyId === voice.id}
++                className="mt-4 w-full rounded-xl border border-red-300 p-3 text-sm font-semibold text-red-700 disabled:opacity-50"
++              >
++                ድምፄንና ናሙናዎቼን ሰርዝ
++              </button>
+             </article>
+           ))}
+         </div>
+@@ -151,11 +249,6 @@ export default function VoicesPage() {
+             {message}
+           </p>
+         )}
+-
+-        <p className="mt-8 text-center text-xs leading-6 text-gray-500">
+-          የድምፅ ስልጠና ሁኔታው በሚቀጥለው የAI ማሰልጠኛ ደረጃ
+-          ይዘምናል።
+-        </p>
+       </div>
+     </main>
+   );
+diff --git a/components/NavBar.tsx b/components/NavBar.tsx
+new file mode 100644
+index 0000000..b69b3aa
+--- /dev/null
++++ b/components/NavBar.tsx
+@@ -0,0 +1,47 @@
++"use client";
++
++import Link from "next/link";
++import { usePathname } from "next/navigation";
++
++const items = [
++  { href: "/", label: "መነሻ", icon: "🏠" },
++  { href: "/tts", label: "ድምፅ", icon: "🗣️" },
++  { href: "/record", label: "ቅረጽ", icon: "🎙️" },
++  { href: "/validate", label: "አረጋግጥ", icon: "✅" },
++  { href: "/voices", label: "ድምፄ", icon: "🎧" },
++  { href: "/profile", label: "እኔ", icon: "👤" },
++];
++
++export default function NavBar() {
++  const pathname = usePathname();
++
++  return (
++    <nav
++      aria-label="ዋና ዝርዝር"
++      className="fixed inset-x-0 bottom-0 z-50 border-t border-gray-200 bg-white"
++    >
++      <ul className="mx-auto flex max-w-xl justify-around">
++        {items.map((item) => {
++          const active =
++            item.href === "/"
++              ? pathname === "/"
++              : pathname.startsWith(item.href);
++
++          return (
++            <li key={item.href} className="flex-1">
++              <Link
++                href={item.href}
++                className={`flex flex-col items-center py-2 text-xs ${
++                  active ? "font-bold text-teal-800" : "text-gray-600"
++                }`}
++              >
++                <span className="text-xl leading-none">{item.icon}</span>
++                <span className="mt-1">{item.label}</span>
++              </Link>
++            </li>
++          );
++        })}
++      </ul>
++    </nav>
++  );
++}
+diff --git a/components/TextToSpeech.tsx b/components/TextToSpeech.tsx
+index 55e1740..8820390 100644
+--- a/components/TextToSpeech.tsx
++++ b/components/TextToSpeech.tsx
+@@ -1,31 +1,37 @@
+-
+ "use client";
+ 
+-import { useEffect, useState } from "react";
++import { useEffect, useRef, useState } from "react";
++
++const MAX_CHARS = 800;
+ 
+ const voices = [
+-  { id: "am-hamen", name: "ሀመን — ሴት ድምፅ" },
+-  { id: "am-yohanes-calm", name: "ዮሐንስ — ወንድ ድምፅ" },
+-  { id: "am-tesfa", name: "ተስፋ — ወንድ ድምፅ" },
+-  { id: "am-muaz", name: "ሙአዝ — ወንድ ድምፅ" },
+-  { id: "am-roba", name: "ሮባ — ወንድ ድምፅ" },
+-  { id: "am-nejat", name: "ነጃት — ሴት ድምፅ" },
++  { id: "auto", name: "ነባሪ ድምፅ" },
++  { id: "my-voice", name: "የእኔ ድምፅ (የተመዘገበው)" },
+ ];
+ 
+ export default function TextToSpeech() {
+   const [text, setText] = useState("");
+-  const [voiceId, setVoiceId] = useState("am-hamen");
++  const [voice, setVoice] = useState("auto");
+   const [audioUrl, setAudioUrl] = useState("");
+   const [loading, setLoading] = useState(false);
+   const [message, setMessage] = useState("");
+ 
++  const urlRef = useRef("");
++  const blobRef = useRef<Blob | null>(null);
++
+   useEffect(() => {
+     return () => {
+-      // The generated audio URL is hosted by the provider.
+-      // It is not an object URL created by this component.
++      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+     };
+   }, []);
+ 
++  function clearAudio() {
++    if (urlRef.current) URL.revokeObjectURL(urlRef.current);
++    urlRef.current = "";
++    blobRef.current = null;
++    setAudioUrl("");
++  }
++
+   async function generateSpeech() {
+     const cleanText = text.trim();
+ 
+@@ -34,44 +40,40 @@ export default function TextToSpeech() {
+       return;
+     }
+ 
+-    if (cleanText.length > 3000) {
+-      setMessage("ጽሑፉ ከ3000 ቁምፊዎች መብለጥ የለበትም።");
++    if (cleanText.length > MAX_CHARS) {
++      setMessage(`ጽሑፉ ከ${MAX_CHARS} ቁምፊዎች መብለጥ የለበትም።`);
+       return;
+     }
+ 
+     setLoading(true);
+     setMessage("");
+-    setAudioUrl("");
++    clearAudio();
+ 
+     try {
+       const response = await fetch("/api/tts", {
+         method: "POST",
+-        headers: {
+-          "Content-Type": "application/json",
+-        },
+-        body: JSON.stringify({ text: cleanText, voiceId }),
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ text: cleanText, voice }),
+       });
+ 
+-      let result: { error?: string; audioUrl?: string };
+-
+-      try {
+-        result = await response.json();
+-      } catch {
+-        throw new Error("ከአገልግሎቱ ትክክለኛ ምላሽ አልተገኘም።");
+-      }
+-
+       if (!response.ok) {
+-        throw new Error(result.error || "ድምፅ ማመንጨት አልተሳካም።");
++        let errorText = "ድምፅ ማመንጨት አልተሳካም።";
++        try {
++          const result = await response.json();
++          if (typeof result.error === "string") errorText = result.error;
++        } catch {
++          // keep the default message
++        }
++        throw new Error(errorText);
+       }
+ 
+-      if (
+-        typeof result.audioUrl !== "string" ||
+-        !result.audioUrl.startsWith("https://")
+-      ) {
+-        throw new Error("የድምፅ ፋይሉ አልተገኘም።");
+-      }
++      const blob = await response.blob();
++      if (blob.size === 0) throw new Error("የድምፅ ፋይሉ አልተገኘም።");
+ 
+-      setAudioUrl(result.audioUrl);
++      const url = URL.createObjectURL(blob);
++      urlRef.current = url;
++      blobRef.current = blob;
++      setAudioUrl(url);
+       setMessage("ድምፁ ተዘጋጅቷል። አሁን ማዳመጥ ትችላለህ።");
+     } catch (error) {
+       setMessage(
+@@ -84,6 +86,23 @@ export default function TextToSpeech() {
+     }
+   }
+ 
++  async function shareAudio() {
++    const blob = blobRef.current;
++    if (!blob) return;
++
++    const file = new File([blob], "amharic-voice.wav", { type: "audio/wav" });
++
++    if (navigator.canShare?.({ files: [file] })) {
++      try {
++        await navigator.share({ files: [file], title: "የአማርኛ ድምፅ" });
++      } catch {
++        // the person closed the share sheet
++      }
++    } else {
++      setMessage("ይህ አሳሽ ማጋራትን አይደግፍም። «አውርድ» ተጠቀም።");
++    }
++  }
++
+   return (
+     <section className="space-y-5 rounded-2xl bg-white p-5 shadow">
+       <div>
+@@ -98,37 +117,41 @@ export default function TextToSpeech() {
+           id="amharic-text"
+           value={text}
+           onChange={(event) => setText(event.target.value)}
+-          maxLength={3000}
++          maxLength={MAX_CHARS}
+           rows={7}
+           placeholder="ለምሳሌ፦ ሰላም፣ እንደምን አላችሁ?"
+           className="w-full rounded-xl border border-gray-300 p-4 leading-8 outline-none focus:border-teal-700"
+         />
+ 
+         <p className="mt-1 text-right text-sm text-gray-500">
+-          {text.length}/3000
++          {text.length}/{MAX_CHARS}
+         </p>
+       </div>
+ 
+       <div>
+-        <label
+-          htmlFor="voice"
+-          className="mb-2 block font-bold text-gray-800"
+-        >
+-          የድምፅ አይነት ምረጥ
++        <label htmlFor="voice" className="mb-2 block font-bold text-gray-800">
++          የድምፅ አይነት
+         </label>
+ 
+         <select
+           id="voice"
+-          value={voiceId}
+-          onChange={(event) => setVoiceId(event.target.value)}
++          value={voice}
++          onChange={(event) => setVoice(event.target.value)}
+           className="w-full rounded-xl border border-gray-300 bg-white p-4"
+         >
+-          {voices.map((voice) => (
+-            <option key={voice.id} value={voice.id}>
+-              {voice.name}
++          {voices.map((item) => (
++            <option key={item.id} value={item.id}>
++              {item.name}
+             </option>
+           ))}
+         </select>
++
++        {voice === "my-voice" && (
++          <p className="mt-2 text-xs leading-6 text-gray-500">
++            ይህ የተመዘገበውን ናሙናህን በመጠቀም ድምፅህን ያባዛል። መጀመሪያ
++            «ድምፄ» ገጽ ላይ ድምፅህን አስመዝግብ።
++          </p>
++        )}
+       </div>
+ 
+       <button
+@@ -148,22 +171,28 @@ export default function TextToSpeech() {
+ 
+       {audioUrl && (
+         <div className="space-y-3 rounded-xl bg-teal-50 p-4">
+-          <h2 className="font-bold text-teal-900">
+-            የተዘጋጀው ድምፅ
+-          </h2>
++          <h2 className="font-bold text-teal-900">የተዘጋጀው ድምፅ</h2>
+ 
+           <audio controls src={audioUrl} className="w-full">
+             አሳሽህ የድምፅ ማጫወቻን አይደግፍም።
+           </audio>
+ 
+-          <a
+-            href={audioUrl}
+-            target="_blank"
+-            rel="noreferrer"
+-            className="block rounded-xl border border-teal-700 px-4 py-3 text-center font-bold text-teal-800"
+-          >
+-            የድምፅ ፋይሉን ክፈት / አውርድ
+-          </a>
++          <div className="grid grid-cols-2 gap-3">
++            <a
++              href={audioUrl}
++              download="amharic-voice.wav"
++              className="rounded-xl border border-teal-700 px-4 py-3 text-center font-bold text-teal-800"
++            >
++              አውርድ
++            </a>
++            <button
++              type="button"
++              onClick={shareAudio}
++              className="rounded-xl border border-teal-700 px-4 py-3 font-bold text-teal-800"
++            >
++              አጋራ
++            </button>
++          </div>
+         </div>
+       )}
+     </section>
+diff --git a/components/VoiceEnrollment.tsx b/components/VoiceEnrollment.tsx
+index 59c6f26..38555fd 100644
+--- a/components/VoiceEnrollment.tsx
++++ b/components/VoiceEnrollment.tsx
+@@ -204,7 +204,7 @@ export default function VoiceEnrollment() {
+ 
+       const { data: existing, error: lookupError } = await supabase
+         .from("voice_profiles")
+-        .select("id")
++        .select("id, consent_to_voice_cloning")
+         .eq("user_id", user.id)
+         .maybeSingle();
+ 
+@@ -214,6 +214,18 @@ export default function VoiceEnrollment() {
+ 
+       if (existing) {
+         profileId = existing.id;
++
++        if (!existing.consent_to_voice_cloning) {
++          const { error: consentError } = await supabase
++            .from("voice_profiles")
++            .update({
++              consent_to_voice_cloning: true,
++              consent_at: new Date().toISOString(),
++            })
++            .eq("id", existing.id);
++
++          if (consentError) throw consentError;
++        }
+       } else {
+         const { data, error } = await supabase
+           .from("voice_profiles")
+diff --git a/inference/README_AM.md b/inference/README_AM.md
+new file mode 100644
+index 0000000..c7ba23b
+--- /dev/null
++++ b/inference/README_AM.md
+@@ -0,0 +1,49 @@
++# የራስህ የOmniVoice ድምፅ አገልጋይ
++
++ይህ አገልጋይ በGPU ላይ ይሠራል። Vercel ላይ ያለው መተግበሪያ (`/api/tts`) ከዚህ ጋር ይነጋገራል።
++
++## 1. ለሙከራ (Google Colab)
++
++Colab ለሙከራ ብቻ ነው፤ ቋሚ አገልግሎት አይደለም።
++
++1. Colab ላይ Runtime → Change runtime type → **T4 GPU**።
++2. `inference` ፎልደሩን ወደ Colab ስቀል (ወይም repoውን clone አድርግ)።
++3. አንድ Cell ውስጥ፦
++
++```
++!pip install -r inference/requirements.txt pyngrok
++import os
++os.environ["TTS_SERVICE_TOKEN"] = "እዚህ-ረጅም-የዘፈቀደ-ሚስጥር-አስገባ"
++```
++
++4. ሁለተኛ Cell ውስጥ አገልጋዩን አስነሳ፦
++
++```
++import threading, uvicorn, sys
++sys.path.insert(0, "inference")
++import server
++threading.Thread(target=lambda: uvicorn.run(server.app, host="0.0.0.0", port=8000), daemon=True).start()
++```
++
++5. ngrok ዋሻ ክፈት (የngrok ነጻ መለያ Authtoken ያስፈልጋል)፦
++
++```
++from pyngrok import ngrok
++ngrok.set_auth_token("የngrok-authtoken")
++print(ngrok.connect(8000).public_url)
++```
++
++6. የታተመውን `https://....ngrok-free.app` አድራሻ ወደ Vercel `TTS_SERVICE_URL` አስገባ።
++   `TTS_SERVICE_TOKEN` በሁለቱም ቦታ አንድ አይነት መሆን አለበት።
++
++## 2. ለProduction
++
++- GPU Cloud Server (ለምሳሌ RunPod፣ Modal፣ Lambda፣ AWS g5) ላይ Docker ወይም `uvicorn server:app --host 0.0.0.0 --port 8000` ማስኬድ።
++- ከፊት HTTPS (Caddy ወይም Nginx) አስቀምጥ፤ Vercel `https://` ብቻ ይቀበላል።
++- ቋሚ አድራሻ ይኑረው። ngrok በProduction ላይ አትጠቀም።
++- `ffmpeg` መጫን አለበት (የራስ ድምፅ ክሎን ለማድረግ)።
++
++## ማስታወሻ
++
++- ይህ ኮድ በOmniVoice ሰነድ መሠረት ተጽፏል፤ **እስካሁን አልተሞከረም**። Colab ላይ `/health` መመለሱን እና አንድ ፈተና ድምፅ መመረቱን አረጋግጥ።
++- ይህ የReference Audio Voice Cloning ነው፤ የሞዴል Fine-tuning አይደለም።
+diff --git a/inference/requirements.txt b/inference/requirements.txt
+new file mode 100644
+index 0000000..cca2251
+--- /dev/null
++++ b/inference/requirements.txt
+@@ -0,0 +1,5 @@
++omnivoice
++fastapi
++uvicorn[standard]
++python-multipart
++soundfile
+diff --git a/inference/server.py b/inference/server.py
+new file mode 100644
+index 0000000..1d85434
+--- /dev/null
++++ b/inference/server.py
+@@ -0,0 +1,111 @@
++"""
++Eyob Vox Hub - OmniVoice inference server.
++
++Runs on a GPU machine (Colab for testing, a GPU cloud server for production).
++The Next.js app calls POST /v1/tts with a shared secret token.
++
++API (verified against the OmniVoice documentation, not yet run by the author):
++  model = OmniVoice.from_pretrained(id, device_map="cuda:0", dtype=torch.float16)
++  audio = model.generate(text=..., ref_audio=..., ref_text=...)  # list of np.ndarray, 24 kHz
++"""
++import hmac
++import io
++import os
++import subprocess
++import tempfile
++import threading
++from contextlib import asynccontextmanager
++
++import soundfile as sf
++import torch
++from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
++from fastapi.responses import Response
++from omnivoice import OmniVoice
++
++MODEL_ID = os.environ.get("OMNIVOICE_MODEL", "african-low-resource/omnivoice-amharic")
++TOKEN = os.environ.get("TTS_SERVICE_TOKEN", "")
++SAMPLE_RATE = 24000
++MAX_CHARS = 800
++MAX_REF_BYTES = 25 * 1024 * 1024
++MAX_REF_SECONDS = 12
++
++state: dict = {"model": None}
++gpu_lock = threading.Lock()  # one generation at a time on the GPU
++
++
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    if not TOKEN or len(TOKEN) < 16:
++        raise RuntimeError("Set TTS_SERVICE_TOKEN to a random secret of 16+ characters.")
++    device = "cuda:0" if torch.cuda.is_available() else "cpu"
++    dtype = torch.float16 if device.startswith("cuda") else torch.float32
++    state["model"] = OmniVoice.from_pretrained(MODEL_ID, device_map=device, dtype=dtype)
++    yield
++
++
++app = FastAPI(lifespan=lifespan)
++
++
++def check_token(authorization: str | None) -> None:
++    expected = f"Bearer {TOKEN}"
++    if not authorization or not hmac.compare_digest(authorization, expected):
++        raise HTTPException(status_code=401, detail="unauthorized")
++
++
++def to_reference_wav(raw: bytes, workdir: str) -> str:
++    """Convert any browser/phone recording to a short 24 kHz mono WAV."""
++    src = os.path.join(workdir, "ref_in")
++    dst = os.path.join(workdir, "ref.wav")
++    with open(src, "wb") as f:
++        f.write(raw)
++    result = subprocess.run(
++        ["ffmpeg", "-y", "-i", src, "-t", str(MAX_REF_SECONDS),
++         "-ac", "1", "-ar", str(SAMPLE_RATE), dst],
++        capture_output=True,
++        timeout=60,
++    )
++    if result.returncode != 0 or not os.path.exists(dst):
++        raise HTTPException(status_code=400, detail="reference audio could not be read")
++    return dst
++
++
++@app.get("/health")
++def health():
++    return {"ok": state["model"] is not None, "model": MODEL_ID}
++
++
++@app.post("/v1/tts")
++def tts(
++    text: str = Form(...),
++    ref_text: str | None = Form(None),
++    ref_audio: UploadFile | None = File(None),
++    authorization: str | None = Header(None),
++):
++    check_token(authorization)
++
++    text = text.strip()
++    if not text or len(text) > MAX_CHARS:
++        raise HTTPException(status_code=400, detail="invalid text length")
++
++    model = state["model"]
++    if model is None:
++        raise HTTPException(status_code=503, detail="model not loaded")
++
++    with tempfile.TemporaryDirectory() as workdir:
++        kwargs = {"text": text}
++
++        if ref_audio is not None:
++            raw = ref_audio.file.read(MAX_REF_BYTES + 1)
++            if not raw or len(raw) > MAX_REF_BYTES:
++                raise HTTPException(status_code=400, detail="invalid reference audio size")
++            kwargs["ref_audio"] = to_reference_wav(raw, workdir)
++            if ref_text and ref_text.strip():
++                kwargs["ref_text"] = ref_text.strip()
++
++        with gpu_lock:
++            audio = model.generate(**kwargs)
++
++        buffer = io.BytesIO()
++        sf.write(buffer, audio[0], SAMPLE_RATE, format="WAV", subtype="PCM_16")
++
++    return Response(content=buffer.getvalue(), media_type="audio/wav")
+diff --git a/middleware.ts b/middleware.ts
+new file mode 100644
+index 0000000..2e2075d
+--- /dev/null
++++ b/middleware.ts
+@@ -0,0 +1,37 @@
++import { createServerClient } from "@supabase/ssr";
++import { NextResponse, type NextRequest } from "next/server";
++
++// Keeps the Supabase login session fresh on every request.
++export async function middleware(request: NextRequest) {
++  let response = NextResponse.next({ request });
++
++  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
++  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
++  if (!url || !key) return response;
++
++  const supabase = createServerClient(url, key, {
++    cookies: {
++      getAll() {
++        return request.cookies.getAll();
++      },
++      setAll(cookiesToSet) {
++        cookiesToSet.forEach(({ name, value }) =>
++          request.cookies.set(name, value)
++        );
++        response = NextResponse.next({ request });
++        cookiesToSet.forEach(({ name, value, options }) =>
++          response.cookies.set(name, value, options)
++        );
++      },
++    },
++  });
++
++  await supabase.auth.getUser();
++  return response;
++}
++
++export const config = {
++  matcher: [
++    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
++  ],
++};
+diff --git a/supabase/migrations/004_harden_voice_tables_seed_sentences_tts_log.sql b/supabase/migrations/004_harden_voice_tables_seed_sentences_tts_log.sql
+new file mode 100644
+index 0000000..8da7e21
+--- /dev/null
++++ b/supabase/migrations/004_harden_voice_tables_seed_sentences_tts_log.sql
+@@ -0,0 +1,154 @@
++-- 004 (ALREADY APPLIED to the live project on 2026-12-14; do not re-run there).
++-- Hardens voice tables, adds missing policies, restricts grants, bucket limits,
++-- TTS request log (rate limiting) and seeds Amharic sentences.
++
++alter table public.voice_profiles alter column status set default 'collecting';
++alter table public.voice_profiles alter column consent_to_voice_cloning set default false;
++alter table public.voice_profiles alter column allow_public_use set default false;
++alter table public.voice_profiles alter column user_id set not null;
++alter table public.voice_profiles alter column display_name set not null;
++alter table public.voice_profiles alter column consent_to_voice_cloning set not null;
++alter table public.voice_profiles alter column allow_public_use set not null;
++alter table public.voice_profiles alter column status set not null;
++
++alter table public.voice_profiles
++  add constraint voice_profiles_user_fk foreign key (user_id) references auth.users(id) on delete cascade,
++  add constraint voice_profiles_user_unique unique (user_id),
++  add constraint voice_profiles_status_check check (status in ('collecting','ready','training','available','rejected')),
++  add constraint voice_profiles_name_check check (length(trim(display_name)) between 1 and 80),
++  add constraint voice_profiles_consent_check check (consent_to_voice_cloning = false or consent_at is not null);
++
++alter table public.voice_training_samples alter column voice_profile_id drop default;
++alter table public.voice_training_samples alter column user_id drop default;
++alter table public.voice_training_samples alter column voice_profile_id set not null;
++alter table public.voice_training_samples alter column user_id set not null;
++alter table public.voice_training_samples alter column transcript set not null;
++alter table public.voice_training_samples alter column audio_path set not null;
++alter table public.voice_training_samples alter column status set not null;
++
++alter table public.voice_training_samples
++  add constraint vts_profile_fk foreign key (voice_profile_id) references public.voice_profiles(id) on delete cascade,
++  add constraint vts_user_fk foreign key (user_id) references auth.users(id) on delete cascade,
++  add constraint vts_audio_path_unique unique (audio_path),
++  add constraint vts_status_check check (status in ('pending','approved','rejected')),
++  add constraint vts_transcript_check check (length(trim(transcript)) between 1 and 1000),
++  add constraint vts_duration_check check (duration_seconds is null or duration_seconds between 1 and 600),
++  add constraint vts_audio_owner_path check (split_part(audio_path, '/', 1) = user_id::text);
++
++create index if not exists vts_profile_idx on public.voice_training_samples(voice_profile_id);
++
++revoke all on public.voice_profiles from anon, authenticated;
++revoke all on public.voice_training_samples from anon, authenticated;
++revoke all on public.validations from anon, authenticated;
++
++grant select, insert, delete on public.voice_profiles to authenticated;
++grant update (display_name, consent_to_voice_cloning, consent_at, allow_public_use)
++  on public.voice_profiles to authenticated;
++grant select, insert, delete on public.voice_training_samples to authenticated;
++
++drop policy if exists "Enable insert for users based on user_id" on public.voice_profiles;
++drop policy if exists voice_profiles_insert_own on public.voice_profiles;
++create policy voice_profiles_insert_own on public.voice_profiles
++  for insert to authenticated
++  with check (user_id = (select auth.uid()) and status = 'collecting');
++
++drop policy if exists voice_profiles_update_own on public.voice_profiles;
++create policy voice_profiles_update_own on public.voice_profiles
++  for update to authenticated
++  using (user_id = (select auth.uid()))
++  with check (user_id = (select auth.uid()));
++
++drop policy if exists voice_profiles_delete_own on public.voice_profiles;
++create policy voice_profiles_delete_own on public.voice_profiles
++  for delete to authenticated
++  using (user_id = (select auth.uid()));
++
++drop policy if exists voice_samples_select_own on public.voice_training_samples;
++create policy voice_samples_select_own on public.voice_training_samples
++  for select to authenticated
++  using (user_id = (select auth.uid()));
++
++drop policy if exists voice_samples_insert_own on public.voice_training_samples;
++create policy voice_samples_insert_own on public.voice_training_samples
++  for insert to authenticated
++  with check (
++    user_id = (select auth.uid())
++    and status = 'pending'
++    and exists (
++      select 1 from public.voice_profiles p
++      where p.id = voice_profile_id
++        and p.user_id = (select auth.uid())
++        and p.consent_to_voice_cloning = true
++    )
++  );
++
++drop policy if exists voice_samples_delete_own on public.voice_training_samples;
++create policy voice_samples_delete_own on public.voice_training_samples
++  for delete to authenticated
++  using (user_id = (select auth.uid()));
++
++drop policy if exists voice_samples_storage_read_own on storage.objects;
++create policy voice_samples_storage_read_own on storage.objects
++  for select to authenticated
++  using (bucket_id = 'voice-training-samples'
++         and (storage.foldername(name))[1] = (select auth.uid())::text);
++
++drop policy if exists voice_samples_storage_delete_own on storage.objects;
++create policy voice_samples_storage_delete_own on storage.objects
++  for delete to authenticated
++  using (bucket_id = 'voice-training-samples'
++         and (storage.foldername(name))[1] = (select auth.uid())::text);
++
++update storage.buckets set file_size_limit = 26214400
++where id in ('voice-training-samples','community-recordings');
++
++create table if not exists public.tts_requests (
++  id uuid primary key default gen_random_uuid(),
++  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
++  kind text not null check (kind in ('preset','clone')),
++  char_count integer not null check (char_count between 1 and 3000),
++  created_at timestamptz not null default now()
++);
++create index if not exists tts_requests_user_time_idx on public.tts_requests(user_id, created_at desc);
++alter table public.tts_requests enable row level security;
++revoke all on public.tts_requests from anon, authenticated;
++grant select, insert on public.tts_requests to authenticated;
++
++drop policy if exists tts_requests_select_own on public.tts_requests;
++create policy tts_requests_select_own on public.tts_requests
++  for select to authenticated using (user_id = (select auth.uid()));
++drop policy if exists tts_requests_insert_own on public.tts_requests;
++create policy tts_requests_insert_own on public.tts_requests
++  for insert to authenticated with check (user_id = (select auth.uid()));
++
++insert into public.community_sentences (text_content, category)
++select v.t, v.c from (values
++ ('ዛሬ ጠዋት ወደ ገበያ ሄድኩ።', 'ዕለታዊ ንግግር'),
++ ('እባክህ በሩን ዝጋው።', 'ዕለታዊ ንግግር'),
++ ('ውሃ መጠጣት ለጤና በጣም ጠቃሚ ነው።', 'ንባብ'),
++ ('ትምህርት ቤት ከቤታችን አጠገብ ይገኛል።', 'ዕለታዊ ንግግር'),
++ ('እናቴ ጣፋጭ ምግብ አዘጋጀች።', 'ዕለታዊ ንግግር'),
++ ('ነገ ከጓደኞቼ ጋር እንገናኛለን።', 'ዕለታዊ ንግግር'),
++ ('አዲስ አበባ የኢትዮጵያ ዋና ከተማ ናት።', 'ንባብ'),
++ ('ልጆቹ በግቢው ውስጥ ኳስ ይጫወታሉ።', 'ንባብ'),
++ ('ዝናብ ስለሚመጣ ጃንጥላህን ያዝ።', 'ዕለታዊ ንግግር'),
++ ('መጽሐፍ ማንበብ እውቀትን ያሳድጋል።', 'ንባብ'),
++ ('አውቶቡሱ በአምስት ሰዓት ይደርሳል።', 'ዕለታዊ ንግግር'),
++ ('እባክዎ ትንሽ ቀስ ብለው ይናገሩ።', 'ዕለታዊ ንግግር'),
++ ('ይህ መንገድ ወደ ባሕር ዳር ይወስዳል።', 'ንባብ'),
++ ('ኢትዮጵያ ብዙ ቋንቋዎችና ባህሎች ያሏት አገር ናት።', 'ንባብ'),
++ ('ገበሬው በማለዳ ወደ እርሻው ሄደ።', 'ንባብ'),
++ ('እንኳን ለልደትህ አደረሰህ።', 'ዕለታዊ ንግግር'),
++ ('አንድ፣ ሁለት፣ ሦስት፣ አራት፣ አምስት።', 'ቁጥሮችና ጥያቄዎች'),
++ ('ከአሥር እስከ ሃያ ድረስ ቁጠር።', 'ቁጥሮችና ጥያቄዎች'),
++ ('ሰዓቱ ስንት ነው?', 'ቁጥሮችና ጥያቄዎች'),
++ ('ስምህ ማን ይባላል?', 'ቁጥሮችና ጥያቄዎች'),
++ ('ይቅርታ፣ በደንብ አልሰማሁህም።', 'ዕለታዊ ንግግር'),
++ ('አመሰግናለሁ፣ በጣም ደስ ብሎኛል።', 'ዕለታዊ ንግግር'),
++ ('መልካም የሥራ ቀን ይሁንልህ።', 'ዕለታዊ ንግግር'),
++ ('ጤና ይስጥልኝ፤ እንኳን ደህና መጡ።', 'ዕለታዊ ንግግር'),
++ ('ተማሪዎች በየቀኑ የቤት ሥራቸውን መሥራት አለባቸው።', 'ንባብ'),
++ ('ክረምቱ ሲመጣ ሜዳው ሁሉ አረንጓዴ ይሆናል።', 'ንባብ'),
++ ('ዛሬ ማታ ዜና እመለከታለሁ።', 'ዕለታዊ ንግግር')
++) as v(t, c)
++where not exists (select 1 from public.community_sentences s where s.text_content = v.t);
+diff --git a/supabase/migrations/005_live_snapshot_community_review.sql b/supabase/migrations/005_live_snapshot_community_review.sql
+new file mode 100644
+index 0000000..be441ec
+--- /dev/null
++++ b/supabase/migrations/005_live_snapshot_community_review.sql
+@@ -0,0 +1,121 @@
++-- 005: SNAPSHOT of what already runs in the live project (applied manually earlier as "V6").
++-- Brings this repository in line with the live database. Safe to re-run.
++
++create or replace function public.ensure_community_recording_audio_exists()
++returns trigger
++language plpgsql
++security definer
++set search_path to ''
++as $function$
++begin
++  if not exists (
++    select 1 from storage.objects so
++    where so.bucket_id = 'community-recordings'
++      and so.name = new.audio_path
++  ) then
++    raise exception 'Uploaded audio object was not found in community-recordings';
++  end if;
++  return new;
++end;
++$function$;
++
++drop trigger if exists community_recordings_require_audio_object on public.community_recordings;
++create trigger community_recordings_require_audio_object
++  before insert or update of audio_path on public.community_recordings
++  for each row execute function public.ensure_community_recording_audio_exists();
++
++-- The live insert policy forces status = 'pending' and a valid active Amharic sentence.
++drop policy if exists community_recordings_insert_own on public.community_recordings;
++drop policy if exists community_recordings_owner_insert on public.community_recordings;
++create policy community_recordings_owner_insert on public.community_recordings
++  for insert to authenticated
++  with check (
++    user_id = (select auth.uid())
++    and status = 'pending'
++    and exists (
++      select 1 from public.community_sentences s
++      where s.id = community_recordings.sentence_id
++        and s.active = true
++        and s.language_code = 'am'
++    )
++  );
++
++alter table public.community_recordings
++  drop constraint if exists community_recordings_audio_owner_path;
++alter table public.community_recordings
++  add constraint community_recordings_audio_owner_path
++  check (split_part(audio_path, '/', 1) = user_id::text);
++
++-- review_community_recording(): the live version supersedes 002 and 003.
++create or replace function public.review_community_recording(p_recording_id uuid, p_decision text)
++returns jsonb
++language plpgsql
++security definer
++set search_path to ''
++as $function$
++declare
++  v_reviewer_id uuid;
++  v_owner_id uuid;
++  v_status text;
++  v_review_count integer;
++  v_approvals integer;
++  v_rejections integer;
++  v_points_awarded integer := 0;
++  v_ledger_id uuid;
++begin
++  v_reviewer_id := auth.uid();
++  if v_reviewer_id is null then raise exception 'Authentication required'; end if;
++  if p_decision is null or p_decision not in ('approved', 'rejected') then
++    raise exception 'Invalid review decision';
++  end if;
++
++  select r.user_id, r.status into v_owner_id, v_status
++  from public.community_recordings r where r.id = p_recording_id for update;
++
++  if not found then raise exception 'Recording not found'; end if;
++  if v_owner_id = v_reviewer_id then raise exception 'You cannot review your own recording'; end if;
++  if v_status <> 'pending' then raise exception 'This recording is no longer pending review'; end if;
++
++  if exists (select 1 from public.community_recording_reviews rr
++             where rr.recording_id = p_recording_id and rr.reviewer_id = v_reviewer_id) then
++    raise exception 'You have already reviewed this recording';
++  end if;
++
++  select count(*)::integer into v_review_count
++  from public.community_recording_reviews rr where rr.recording_id = p_recording_id;
++  if v_review_count >= 3 then raise exception 'This recording has reached its review limit'; end if;
++
++  insert into public.community_recording_reviews (recording_id, reviewer_id, decision)
++  values (p_recording_id, v_reviewer_id, p_decision);
++
++  select count(*)::integer,
++         count(*) filter (where rr.decision = 'approved')::integer,
++         count(*) filter (where rr.decision = 'rejected')::integer
++  into v_review_count, v_approvals, v_rejections
++  from public.community_recording_reviews rr where rr.recording_id = p_recording_id;
++
++  if v_approvals >= 2 then v_status := 'approved';
++  elsif v_rejections >= 2 then v_status := 'rejected';
++  elsif v_review_count >= 3 then
++    if v_approvals > v_rejections then v_status := 'approved'; else v_status := 'rejected'; end if;
++  else v_status := 'pending';
++  end if;
++
++  if v_status in ('approved', 'rejected') then
++    update public.community_recordings set status = v_status where id = p_recording_id;
++    if v_status = 'approved' then
++      insert into public.community_points_ledger (user_id, recording_id, points, reason)
++      values (v_owner_id, p_recording_id, 10, 'community_recording_approved')
++      on conflict (recording_id) do nothing
++      returning id into v_ledger_id;
++      if v_ledger_id is not null then v_points_awarded := 10; end if;
++    end if;
++  end if;
++
++  return jsonb_build_object('status', v_status, 'review_count', v_review_count,
++    'approvals', v_approvals, 'rejections', v_rejections, 'points_awarded', v_points_awarded);
++end;
++$function$;
++
++revoke all on function public.review_community_recording(uuid, text) from public, anon;
++grant execute on function public.review_community_recording(uuid, text) to authenticated;

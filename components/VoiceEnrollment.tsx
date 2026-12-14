@@ -204,7 +204,7 @@ export default function VoiceEnrollment() {
 
       const { data: existing, error: lookupError } = await supabase
         .from("voice_profiles")
-        .select("id")
+        .select("id, consent_to_voice_cloning")
         .eq("user_id", user.id)
         .maybeSingle();
 
@@ -214,6 +214,18 @@ export default function VoiceEnrollment() {
 
       if (existing) {
         profileId = existing.id;
+
+        if (!existing.consent_to_voice_cloning) {
+          const { error: consentError } = await supabase
+            .from("voice_profiles")
+            .update({
+              consent_to_voice_cloning: true,
+              consent_at: new Date().toISOString(),
+            })
+            .eq("id", existing.id);
+
+          if (consentError) throw consentError;
+        }
       } else {
         const { data, error } = await supabase
           .from("voice_profiles")

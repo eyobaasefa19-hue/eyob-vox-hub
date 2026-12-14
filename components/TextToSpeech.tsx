@@ -1,30 +1,36 @@
-
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+
+const MAX_CHARS = 800;
 
 const voices = [
-  { id: "am-hamen", name: "ሀመን — ሴት ድምፅ" },
-  { id: "am-yohanes-calm", name: "ዮሐንስ — ወንድ ድምፅ" },
-  { id: "am-tesfa", name: "ተስፋ — ወንድ ድምፅ" },
-  { id: "am-muaz", name: "ሙአዝ — ወንድ ድምፅ" },
-  { id: "am-roba", name: "ሮባ — ወንድ ድምፅ" },
-  { id: "am-nejat", name: "ነጃት — ሴት ድምፅ" },
+  { id: "auto", name: "ነባሪ ድምፅ" },
+  { id: "my-voice", name: "የእኔ ድምፅ (የተመዘገበው)" },
 ];
 
 export default function TextToSpeech() {
   const [text, setText] = useState("");
-  const [voiceId, setVoiceId] = useState("am-hamen");
+  const [voice, setVoice] = useState("auto");
   const [audioUrl, setAudioUrl] = useState("");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
 
+  const urlRef = useRef("");
+  const blobRef = useRef<Blob | null>(null);
+
   useEffect(() => {
     return () => {
-      // The generated audio URL is hosted by the provider.
-      // It is not an object URL created by this component.
+      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
     };
   }, []);
+
+  function clearAudio() {
+    if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    urlRef.current = "";
+    blobRef.current = null;
+    setAudioUrl("");
+  }
 
   async function generateSpeech() {
     const cleanText = text.trim();
@@ -34,44 +40,40 @@ export default function TextToSpeech() {
       return;
     }
 
-    if (cleanText.length > 3000) {
-      setMessage("ጽሑፉ ከ3000 ቁምፊዎች መብለጥ የለበትም።");
+    if (cleanText.length > MAX_CHARS) {
+      setMessage(`ጽሑፉ ከ${MAX_CHARS} ቁምፊዎች መብለጥ የለበትም።`);
       return;
     }
 
     setLoading(true);
     setMessage("");
-    setAudioUrl("");
+    clearAudio();
 
     try {
       const response = await fetch("/api/tts", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ text: cleanText, voiceId }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: cleanText, voice }),
       });
 
-      let result: { error?: string; audioUrl?: string };
-
-      try {
-        result = await response.json();
-      } catch {
-        throw new Error("ከአገልግሎቱ ትክክለኛ ምላሽ አልተገኘም።");
-      }
-
       if (!response.ok) {
-        throw new Error(result.error || "ድምፅ ማመንጨት አልተሳካም።");
+        let errorText = "ድምፅ ማመንጨት አልተሳካም።";
+        try {
+          const result = await response.json();
+          if (typeof result.error === "string") errorText = result.error;
+        } catch {
+          // keep the default message
+        }
+        throw new Error(errorText);
       }
 
-      if (
-        typeof result.audioUrl !== "string" ||
-        !result.audioUrl.startsWith("https://")
-      ) {
-        throw new Error("የድምፅ ፋይሉ አልተገኘም።");
-      }
+      const blob = await response.blob();
+      if (blob.size === 0) throw new Error("የድምፅ ፋይሉ አልተገኘም።");
 
-      setAudioUrl(result.audioUrl);
+      const url = URL.createObjectURL(blob);
+      urlRef.current = url;
+      blobRef.current = blob;
+      setAudioUrl(url);
       setMessage("ድምፁ ተዘጋጅቷል። አሁን ማዳመጥ ትችላለህ።");
     } catch (error) {
       setMessage(
@@ -81,6 +83,23 @@ export default function TextToSpeech() {
       );
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function shareAudio() {
+    const blob = blobRef.current;
+    if (!blob) return;
+
+    const file = new File([blob], "amharic-voice.wav", { type: "audio/wav" });
+
+    if (navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: "የአማርኛ ድምፅ" });
+      } catch {
+        // the person closed the share sheet
+      }
+    } else {
+      setMessage("ይህ አሳሽ ማጋራትን አይደግፍም። «አውርድ» ተጠቀም።");
     }
   }
 
@@ -98,37 +117,41 @@ export default function TextToSpeech() {
           id="amharic-text"
           value={text}
           onChange={(event) => setText(event.target.value)}
-          maxLength={3000}
+          maxLength={MAX_CHARS}
           rows={7}
           placeholder="ለምሳሌ፦ ሰላም፣ እንደምን አላችሁ?"
           className="w-full rounded-xl border border-gray-300 p-4 leading-8 outline-none focus:border-teal-700"
         />
 
         <p className="mt-1 text-right text-sm text-gray-500">
-          {text.length}/3000
+          {text.length}/{MAX_CHARS}
         </p>
       </div>
 
       <div>
-        <label
-          htmlFor="voice"
-          className="mb-2 block font-bold text-gray-800"
-        >
-          የድምፅ አይነት ምረጥ
+        <label htmlFor="voice" className="mb-2 block font-bold text-gray-800">
+          የድምፅ አይነት
         </label>
 
         <select
           id="voice"
-          value={voiceId}
-          onChange={(event) => setVoiceId(event.target.value)}
+          value={voice}
+          onChange={(event) => setVoice(event.target.value)}
           className="w-full rounded-xl border border-gray-300 bg-white p-4"
         >
-          {voices.map((voice) => (
-            <option key={voice.id} value={voice.id}>
-              {voice.name}
+          {voices.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.name}
             </option>
           ))}
         </select>
+
+        {voice === "my-voice" && (
+          <p className="mt-2 text-xs leading-6 text-gray-500">
+            ይህ የተመዘገበውን ናሙናህን በመጠቀም ድምፅህን ያባዛል። መጀመሪያ
+            «ድምፄ» ገጽ ላይ ድምፅህን አስመዝግብ።
+          </p>
+        )}
       </div>
 
       <button
@@ -148,22 +171,28 @@ export default function TextToSpeech() {
 
       {audioUrl && (
         <div className="space-y-3 rounded-xl bg-teal-50 p-4">
-          <h2 className="font-bold text-teal-900">
-            የተዘጋጀው ድምፅ
-          </h2>
+          <h2 className="font-bold text-teal-900">የተዘጋጀው ድምፅ</h2>
 
           <audio controls src={audioUrl} className="w-full">
             አሳሽህ የድምፅ ማጫወቻን አይደግፍም።
           </audio>
 
-          <a
-            href={audioUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="block rounded-xl border border-teal-700 px-4 py-3 text-center font-bold text-teal-800"
-          >
-            የድምፅ ፋይሉን ክፈት / አውርድ
-          </a>
+          <div className="grid grid-cols-2 gap-3">
+            <a
+              href={audioUrl}
+              download="amharic-voice.wav"
+              className="rounded-xl border border-teal-700 px-4 py-3 text-center font-bold text-teal-800"
+            >
+              አውርድ
+            </a>
+            <button
+              type="button"
+              onClick={shareAudio}
+              className="rounded-xl border border-teal-700 px-4 py-3 font-bold text-teal-800"
+            >
+              አጋራ
+            </button>
+          </div>
         </div>
       )}
     </section>

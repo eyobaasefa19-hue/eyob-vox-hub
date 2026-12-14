@@ -34,6 +34,20 @@ export default function HomePage() {
           </Link>
 
           <Link
+            href="/validate"
+            className="rounded-xl border border-teal-700 px-6 py-4 font-bold text-teal-800"
+          >
+            ✅ የሌሎችን ቅጂ አረጋግጥ
+          </Link>
+
+          <Link
+            href="/voices"
+            className="rounded-xl border border-teal-700 px-6 py-4 font-bold text-teal-800"
+          >
+            🎧 ድምፄና ፈቃዶቼ
+          </Link>
+
+          <Link
             href="/login"
             className="rounded-xl border border-gray-300 px-6 py-4 font-bold text-gray-700"
           >

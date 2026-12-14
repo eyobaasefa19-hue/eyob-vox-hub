@@ -18,44 +18,80 @@ export async function GET() {
     );
   }
 
-  const { data, error } = await supabase
+  // Recordings this reviewer already judged must not be shown again.
+  const { data: mine, error: mineError } = await supabase
+    .from("community_recording_reviews")
+    .select("recording_id")
+    .eq("reviewer_id", user.id);
+
+  if (mineError) {
+    return NextResponse.json(
+      { error: "የግምገማ ታሪክህን ማንበብ አልተቻለም።" },
+      { status: 500 }
+    );
+  }
+
+  const reviewedIds = (mine ?? []).map((r) => r.recording_id);
+
+  let query = supabase
     .from("community_recordings")
-    .select("id, sentence_id, user_id, audio_path, status, created_at")
+    .select("id, sentence_id, audio_path, created_at")
     .eq("status", "pending")
     .neq("user_id", user.id)
     .order("created_at", { ascending: true })
     .limit(20);
 
+  if (reviewedIds.length > 0) {
+    query = query.not("id", "in", `(${reviewedIds.join(",")})`);
+  }
+
+  const { data, error } = await query;
+
   if (error) {
     return NextResponse.json(
-      { error: "የሚጠብቁ ቅጂዎችን ማምጣት አልተቻለም። " + error.message },
-      { status: 400 }
+      { error: "የሚጠብቁ ቅጂዎችን ማምጣት አልተቻለም።" },
+      { status: 500 }
     );
   }
 
-  const recordings = await Promise.all(
-    (data ?? []).map(async (recording) => {
-      const [sentenceResult, audioResult] = await Promise.all([
-        supabase
-          .from("community_sentences")
-          .select("text_content, category")
-          .eq("id", recording.sentence_id)
-          .maybeSingle(),
+  const rows = data ?? [];
 
-        supabase.storage
-          .from("community-recordings")
-          .createSignedUrl(recording.audio_path, 300),
-      ]);
+  if (rows.length === 0) {
+    return NextResponse.json(
+      { recordings: [] },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
 
-      return {
-        id: recording.id,
-        sentence: sentenceResult.data?.text_content ?? "",
-        category: sentenceResult.data?.category ?? "",
-        audioUrl: audioResult.data?.signedUrl ?? null,
-        createdAt: recording.created_at,
-      };
-    })
+  const sentenceIds = [...new Set(rows.map((r) => r.sentence_id))];
+
+  const [sentencesResult, signedResult] = await Promise.all([
+    supabase
+      .from("community_sentences")
+      .select("id, text_content, category")
+      .in("id", sentenceIds),
+    supabase.storage
+      .from("community-recordings")
+      .createSignedUrls(
+        rows.map((r) => r.audio_path),
+        300
+      ),
+  ]);
+
+  const sentenceById = new Map(
+    (sentencesResult.data ?? []).map((s) => [s.id, s])
   );
+  const urlByPath = new Map(
+    (signedResult.data ?? []).map((s) => [s.path, s.signedUrl])
+  );
+
+  const recordings = rows.map((row) => ({
+    id: row.id,
+    sentence: sentenceById.get(row.sentence_id)?.text_content ?? "",
+    category: sentenceById.get(row.sentence_id)?.category ?? "",
+    audioUrl: urlByPath.get(row.audio_path) ?? null,
+    createdAt: row.created_at,
+  }));
 
   return NextResponse.json(
     { recordings },
