@@ -199,8 +199,11 @@ export default function VoiceEnrollment() {
         error: authError,
       } = await supabase.auth.getUser();
 
-      if (authError) throw authError;
-      if (!user) throw new Error("መጀመሪያ ወደ መለያህ ግባ።");
+      if (authError || !user) {
+        throw new Error(
+          "የመግቢያ ጊዜህ አልፏል ወይም አልገባህም። እባክህ ወደ «እኔ» ገጽ ሂደህ እንደገና ግባ።"
+        );
+      }
 
       const { data: existing, error: lookupError } = await supabase
         .from("voice_profiles")

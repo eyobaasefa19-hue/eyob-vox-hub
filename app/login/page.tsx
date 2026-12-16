@@ -5,6 +5,26 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { createSupabaseClient } from "@/lib/supabaseClient";
 
+function loginErrorText(error: unknown) {
+  const text = error instanceof Error ? error.message : "";
+  if (text.includes("Invalid login credentials"))
+    return "ኢሜይሉ ወይም የይለፍ ቃሉ ትክክል አይደለም።";
+  if (text.includes("Email not confirmed"))
+    return "ኢሜይልህ ገና አልተረጋገጠም። የተላከልህን መልዕክት ክፈት።";
+  if (text.includes("already registered"))
+    return "ይህ ኢሜይል ቀድሞ ተመዝግቧል። «ግባ» የሚለውን ተጠቀም።";
+  if (text.includes("Password should be"))
+    return "የይለፍ ቃሉ ቢያንስ 6 ፊደሎች መሆን አለበት።";
+  if (text.toLowerCase().includes("rate limit"))
+    return "ብዙ ጊዜ ሞክረሃል። ጥቂት ቆይተህ እንደገና ሞክር።";
+  return "ስህተት ተፈጥሯል። እንደገና ሞክር።";
+}
+
+function safeNextPath() {
+  const next = new URLSearchParams(window.location.search).get("next") ?? "";
+  return next.startsWith("/") && !next.startsWith("//") ? next : "/record";
+}
+
 export default function LoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState("");
@@ -33,15 +53,11 @@ export default function LoginPage() {
       if (isSignup && !result.data.session) {
         setMessage("መለያህ ተፈጥሯል። ኢሜይልህን አረጋግጥ።");
       } else {
-        router.push("/record");
+        router.push(safeNextPath());
         router.refresh();
       }
     } catch (error) {
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : "ስህተት ተፈጥሯል።"
-      );
+      setMessage(loginErrorText(error));
     } finally {
       setLoading(false);
     }

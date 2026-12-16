@@ -211,8 +211,11 @@ export default function AudioRecorder() {
         error: authError,
       } = await supabase.auth.getUser();
 
-      if (authError) throw authError;
-      if (!user) throw new Error("መጀመሪያ ወደ መለያህ ግባ።");
+      if (authError || !user) {
+        throw new Error(
+          "የመግቢያ ጊዜህ አልፏል ወይም አልገባህም። እባክህ ወደ «እኔ» ገጽ ሂደህ እንደገና ግባ።"
+        );
+      }
 
       const extension = audioBlob.type.includes("mp4") ? "m4a" : "webm";
       filePath = `${user.id}/${crypto.randomUUID()}.${extension}`;
