@@ -1,7 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
-const PRIVATE_PAGES = ["/record", "/validate", "/voices", "/profile", "/tts"];
+const PRIVATE_PAGES = ["/record", "/validate", "/voices", "/profile", "/tts", "/admin"];
 
 // Keeps the Supabase login session fresh on every request and sends
 // signed-out visitors of private pages to the login page.

@@ -1,0 +1,341 @@
+diff -ruN a/app/admin/page.tsx b/app/admin/page.tsx
+--- a/app/admin/page.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/app/admin/page.tsx	2026-12-16 14:59:57.479904090 +0000
+@@ -0,0 +1,219 @@
++"use client";
++
++import { useCallback, useEffect, useState } from "react";
++import { createSupabaseClient } from "@/lib/supabaseClient";
++
++type Stats = {
++  users: number;
++  recordings_pending: number;
++  recordings_approved: number;
++  recordings_rejected: number;
++  reviews_total: number;
++  voice_profiles: number;
++  voice_consented: number;
++  tts_requests_24h: number;
++  points_total: number;
++};
++
++type Recording = {
++  id: string;
++  user_id: string;
++  user_email: string | null;
++  sentence: string;
++  status: string;
++  created_at: string;
++};
++
++type TopUser = { user_id: string; user_email: string | null; points: number };
++
++const filters = [
++  { value: "pending", label: "በመጠበቅ ላይ" },
++  { value: "approved", label: "የጸደቁ" },
++  { value: "rejected", label: "የተከለከሉ" },
++  { value: "all", label: "ሁሉም" },
++];
++
++const statusText: Record<string, string> = {
++  pending: "በመጠበቅ ላይ",
++  approved: "ጸድቋል",
++  rejected: "ተከልክሏል",
++};
++
++export default function AdminPage() {
++  const [stats, setStats] = useState<Stats | null>(null);
++  const [recordings, setRecordings] = useState<Recording[]>([]);
++  const [top, setTop] = useState<TopUser[]>([]);
++  const [filter, setFilter] = useState("pending");
++  const [loading, setLoading] = useState(true);
++  const [busyId, setBusyId] = useState<string | null>(null);
++  const [message, setMessage] = useState("");
++  const [denied, setDenied] = useState(false);
++
++  const loadAll = useCallback(async (status: string) => {
++    const supabase = createSupabaseClient();
++    setLoading(true);
++    setMessage("");
++
++    const [s, r, t] = await Promise.all([
++      supabase.rpc("admin_dashboard_stats"),
++      supabase.rpc("admin_list_recordings", {
++        p_status: status === "all" ? null : status,
++        p_limit: 50,
++      }),
++      supabase.rpc("admin_top_points", { p_limit: 20 }),
++    ]);
++
++    const error = s.error ?? r.error ?? t.error;
++    if (error) {
++      if (error.message.includes("Not an admin") || error.message.includes("JWT")) {
++        setDenied(true);
++      } else {
++        setMessage("መረጃውን መጫን አልተቻለም።");
++      }
++      setLoading(false);
++      return;
++    }
++
++    setStats(s.data as Stats);
++    setRecordings((r.data ?? []) as Recording[]);
++    setTop((t.data ?? []) as TopUser[]);
++    setLoading(false);
++  }, []);
++
++  useEffect(() => {
++    void loadAll(filter);
++  }, [filter, loadAll]);
++
++  async function setStatus(recordingId: string, status: string) {
++    setBusyId(recordingId);
++    setMessage("");
++    try {
++      const supabase = createSupabaseClient();
++      const { error } = await supabase.rpc("admin_set_recording_status", {
++        p_recording_id: recordingId,
++        p_status: status,
++      });
++      if (error) throw error;
++      setMessage("ውሳኔው ተቀምጧል።");
++      await loadAll(filter);
++    } catch {
++      setMessage("ውሳኔውን ማስቀመጥ አልተቻለም።");
++    } finally {
++      setBusyId(null);
++    }
++  }
++
++  if (denied) {
++    return (
++      <main className="min-h-screen px-4 py-16 text-center">
++        <p className="text-lg font-bold">ይህ ገጽ ለአስተዳዳሪዎች ብቻ ነው።</p>
++        <p className="mt-3 text-sm text-gray-600">
++          አስተዳዳሪ ከሆንክ ከ«እኔ» ገጽ ውጣና እንደገና ግባ።
++        </p>
++      </main>
++    );
++  }
++
++  return (
++    <main className="min-h-screen px-4 py-8">
++      <div className="mx-auto max-w-xl">
++        <header className="my-6 text-center">
++          <h1 className="text-2xl font-bold text-teal-800">የአስተዳዳሪ ዳሽቦርድ</h1>
++        </header>
++
++        {loading && !stats && <p className="py-8 text-center">በመጫን ላይ...</p>}
++
++        {stats && (
++          <section className="grid grid-cols-2 gap-3">
++            <Card label="ተጠቃሚዎች" value={stats.users} />
++            <Card label="ጠቅላላ ነጥብ" value={stats.points_total} />
++            <Card label="በመጠበቅ ላይ ያሉ ቅጂዎች" value={stats.recordings_pending} />
++            <Card label="የጸደቁ ቅጂዎች" value={stats.recordings_approved} />
++            <Card label="የተከለከሉ ቅጂዎች" value={stats.recordings_rejected} />
++            <Card label="ጠቅላላ ግምገማዎች" value={stats.reviews_total} />
++            <Card label="የድምፅ መገለጫዎች" value={stats.voice_profiles} />
++            <Card label="ድምፅ ለመባዛት ፈቃድ" value={stats.voice_consented} />
++            <Card label="ባለፉት 24 ሰዓታት የድምፅ ጥያቄ" value={stats.tts_requests_24h} />
++          </section>
++        )}
++
++        <h2 className="mb-3 mt-8 font-bold">ቅጂዎች</h2>
++
++        <div className="mb-4 flex flex-wrap gap-2">
++          {filters.map((f) => (
++            <button
++              key={f.value}
++              onClick={() => setFilter(f.value)}
++              className={`rounded-full px-4 py-2 text-sm ${
++                filter === f.value
++                  ? "bg-teal-700 text-white"
++                  : "border border-gray-300 text-gray-700"
++              }`}
++            >
++              {f.label}
++            </button>
++          ))}
++        </div>
++
++        {!loading && recordings.length === 0 && (
++          <p className="rounded-xl bg-gray-100 p-5 text-center text-sm">ምንም ቅጂ የለም።</p>
++        )}
++
++        <ul className="space-y-3">
++          {recordings.map((r) => (
++            <li key={r.id} className="rounded-xl bg-white p-4 shadow-sm">
++              <p className="leading-7">{r.sentence}</p>
++              <p className="mt-2 break-all text-xs text-gray-500">
++                {r.user_email ?? r.user_id} · {statusText[r.status] ?? r.status} ·{" "}
++                {new Date(r.created_at).toLocaleDateString("am-ET")}
++              </p>
++
++              <div className="mt-3 grid grid-cols-2 gap-2">
++                <button
++                  disabled={busyId === r.id || r.status === "approved"}
++                  onClick={() => void setStatus(r.id, "approved")}
++                  className="rounded-lg bg-teal-700 p-2 text-sm font-semibold text-white disabled:opacity-40"
++                >
++                  አጽድቅ
++                </button>
++                <button
++                  disabled={busyId === r.id || r.status === "rejected"}
++                  onClick={() => void setStatus(r.id, "rejected")}
++                  className="rounded-lg border border-red-300 p-2 text-sm font-semibold text-red-700 disabled:opacity-40"
++                >
++                  ከልክል
++                </button>
++              </div>
++            </li>
++          ))}
++        </ul>
++
++        <h2 className="mb-3 mt-8 font-bold">ከፍተኛ ነጥብ ያላቸው</h2>
++        <ul className="divide-y rounded-xl bg-white shadow-sm">
++          {top.length === 0 && <li className="p-4 text-sm text-gray-500">ገና ነጥብ የለም።</li>}
++          {top.map((u) => (
++            <li key={u.user_id} className="flex items-center justify-between gap-3 p-4 text-sm">
++              <span className="break-all">{u.user_email ?? u.user_id}</span>
++              <span className="font-bold text-teal-800">{u.points}</span>
++            </li>
++          ))}
++        </ul>
++
++        {message && (
++          <p className="mt-5 break-words rounded-lg bg-gray-100 p-3 text-center text-sm">
++            {message}
++          </p>
++        )}
++      </div>
++    </main>
++  );
++}
++
++function Card({ label, value }: { label: string; value: number }) {
++  return (
++    <div className="rounded-xl bg-white p-4 text-center shadow">
++      <p className="text-2xl font-bold text-teal-800">{value}</p>
++      <p className="mt-1 text-xs text-gray-600">{label}</p>
++    </div>
++  );
++}
+diff -ruN a/middleware.ts b/middleware.ts
+--- a/middleware.ts	2026-12-16 14:59:57.513875560 +0000
++++ b/middleware.ts	2026-12-16 14:59:57.491335199 +0000
+@@ -1,7 +1,7 @@
+ import { createServerClient } from "@supabase/ssr";
+ import { NextResponse, type NextRequest } from "next/server";
+ 
+-const PRIVATE_PAGES = ["/record", "/validate", "/voices", "/profile", "/tts"];
++const PRIVATE_PAGES = ["/record", "/validate", "/voices", "/profile", "/tts", "/admin"];
+ 
+ // Keeps the Supabase login session fresh on every request and sends
+ // signed-out visitors of private pages to the login page.
+diff -ruN a/supabase/migrations/006_admin_dashboard.sql b/supabase/migrations/006_admin_dashboard.sql
+--- a/supabase/migrations/006_admin_dashboard.sql	1970-01-01 00:00:00.000000000 +0000
++++ b/supabase/migrations/006_admin_dashboard.sql	2026-12-16 14:59:57.480100849 +0000
+@@ -0,0 +1,102 @@
++-- 006 (ALREADY APPLIED to the live project; do not re-run there).
++-- Admin role + admin-only functions. Admin rights are checked on the server.
++
++create table if not exists public.app_admins (
++  user_id uuid primary key references auth.users(id) on delete cascade
++);
++alter table public.app_admins enable row level security;
++revoke all on public.app_admins from anon, authenticated;
++
++create or replace function public.is_app_admin()
++returns boolean language sql stable security definer set search_path to ''
++as $$
++  select exists (select 1 from public.app_admins a where a.user_id = (select auth.uid()));
++$$;
++revoke all on function public.is_app_admin() from public, anon;
++grant execute on function public.is_app_admin() to authenticated;
++
++insert into public.app_admins (user_id)
++select id from auth.users order by created_at asc limit 1
++on conflict do nothing;
++
++create or replace function public.admin_dashboard_stats()
++returns jsonb language plpgsql security definer set search_path to ''
++as $$
++begin
++  if not public.is_app_admin() then raise exception 'Not an admin'; end if;
++  return jsonb_build_object(
++    'users', (select count(*) from auth.users),
++    'recordings_pending', (select count(*) from public.community_recordings where status = 'pending'),
++    'recordings_approved', (select count(*) from public.community_recordings where status = 'approved'),
++    'recordings_rejected', (select count(*) from public.community_recordings where status = 'rejected'),
++    'reviews_total', (select count(*) from public.community_recording_reviews),
++    'voice_profiles', (select count(*) from public.voice_profiles),
++    'voice_consented', (select count(*) from public.voice_profiles where consent_to_voice_cloning),
++    'tts_requests_24h', (select count(*) from public.tts_requests where created_at > now() - interval '1 day'),
++    'points_total', (select coalesce(sum(points), 0) from public.community_points_ledger)
++  );
++end;
++$$;
++
++create or replace function public.admin_list_recordings(p_status text default null, p_limit integer default 50)
++returns table (id uuid, user_id uuid, user_email text, sentence text, status text, created_at timestamptz)
++language plpgsql security definer set search_path to ''
++as $$
++begin
++  if not public.is_app_admin() then raise exception 'Not an admin'; end if;
++  if p_status is not null and p_status not in ('pending','approved','rejected') then
++    raise exception 'Invalid status';
++  end if;
++  return query
++    select r.id, r.user_id, u.email::text, s.text_content, r.status, r.created_at
++    from public.community_recordings r
++    join public.community_sentences s on s.id = r.sentence_id
++    left join auth.users u on u.id = r.user_id
++    where p_status is null or r.status = p_status
++    order by r.created_at desc
++    limit least(greatest(p_limit, 1), 200);
++end;
++$$;
++
++create or replace function public.admin_set_recording_status(p_recording_id uuid, p_status text)
++returns void language plpgsql security definer set search_path to ''
++as $$
++declare v_owner uuid;
++begin
++  if not public.is_app_admin() then raise exception 'Not an admin'; end if;
++  if p_status not in ('pending','approved','rejected') then raise exception 'Invalid status'; end if;
++  select r.user_id into v_owner from public.community_recordings r where r.id = p_recording_id;
++  if not found then raise exception 'Recording not found'; end if;
++  update public.community_recordings set status = p_status where id = p_recording_id;
++  if p_status = 'approved' then
++    insert into public.community_points_ledger (user_id, recording_id, points, reason)
++    values (v_owner, p_recording_id, 10, 'admin_approved')
++    on conflict (recording_id) do nothing;
++  end if;
++end;
++$$;
++
++create or replace function public.admin_top_points(p_limit integer default 20)
++returns table (user_id uuid, user_email text, points bigint)
++language plpgsql security definer set search_path to ''
++as $$
++begin
++  if not public.is_app_admin() then raise exception 'Not an admin'; end if;
++  return query
++    select l.user_id, u.email::text, sum(l.points)::bigint
++    from public.community_points_ledger l
++    left join auth.users u on u.id = l.user_id
++    group by l.user_id, u.email
++    order by sum(l.points) desc
++    limit least(greatest(p_limit, 1), 100);
++end;
++$$;
++
++revoke all on function public.admin_dashboard_stats() from public, anon;
++revoke all on function public.admin_list_recordings(text, integer) from public, anon;
++revoke all on function public.admin_set_recording_status(uuid, text) from public, anon;
++revoke all on function public.admin_top_points(integer) from public, anon;
++grant execute on function public.admin_dashboard_stats() to authenticated;
++grant execute on function public.admin_list_recordings(text, integer) to authenticated;
++grant execute on function public.admin_set_recording_status(uuid, text) to authenticated;
++grant execute on function public.admin_top_points(integer) to authenticated;
