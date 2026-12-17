@@ -32,6 +32,7 @@ export default function ProfilePage() {
   const [recordings, setRecordings] = useState<MyRecording[]>([]);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
+  const [isAdmin, setIsAdmin] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -47,6 +48,9 @@ export default function ProfilePage() {
           if (active) setMessage("መገለጫህን ለማየት መጀመሪያ ግባ።");
           return;
         }
+
+        const { data: adminFlag } = await supabase.rpc("is_app_admin");
+        if (active) setIsAdmin(adminFlag === true);
 
         const [ledger, recs, reviews] = await Promise.all([
           supabase.from("community_points_ledger").select("points"),
@@ -149,9 +153,18 @@ export default function ProfilePage() {
               </ul>
             )}
 
+            {isAdmin && (
+              <Link
+                href="/admin"
+                className="mt-8 block w-full rounded-xl bg-teal-700 p-3 text-center font-bold text-white"
+              >
+                🛠️ የአስተዳዳሪ ዳሽቦርድ
+              </Link>
+            )}
+
             <button
               onClick={() => void signOut()}
-              className="mt-8 w-full rounded-xl border border-gray-300 p-3 font-semibold text-gray-700"
+              className="mt-4 w-full rounded-xl border border-gray-300 p-3 font-semibold text-gray-700"
             >
               ውጣ
             </button>
