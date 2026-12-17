@@ -34,6 +34,15 @@ export async function POST(request: Request) {
     return fail("መጀመሪያ ወደ መለያህ ግባ።", 401);
   }
 
+  // Speech generation is limited to admins for now (no paid GPU yet).
+  const { data: isAdmin } = await supabase.rpc("is_app_admin");
+  if (isAdmin !== true) {
+    return fail(
+      "ድምፅ ማመንጨት ለጊዜው ለአስተዳዳሪ ብቻ ነው የሚገኘው።",
+      403
+    );
+  }
+
   let body: { text?: unknown; voice?: unknown };
   try {
     body = await request.json();

@@ -1,0 +1,82 @@
+diff -ruN a/app/api/tts/route.ts b/app/api/tts/route.ts
+--- a/app/api/tts/route.ts	2026-12-14 12:44:25.000000000 +0000
++++ b/app/api/tts/route.ts	2026-12-17 13:57:28.488577143 +0000
+@@ -34,6 +34,15 @@
+     return fail("መጀመሪያ ወደ መለያህ ግባ።", 401);
+   }
+ 
++  // Speech generation is limited to admins for now (no paid GPU yet).
++  const { data: isAdmin } = await supabase.rpc("is_app_admin");
++  if (isAdmin !== true) {
++    return fail(
++      "ድምፅ ማመንጨት ለጊዜው ለአስተዳዳሪ ብቻ ነው የሚገኘው።",
++      403
++    );
++  }
++
+   let body: { text?: unknown; voice?: unknown };
+   try {
+     body = await request.json();
+diff -ruN a/components/TextToSpeech.tsx b/components/TextToSpeech.tsx
+--- a/components/TextToSpeech.tsx	2026-12-14 12:45:33.000000000 +0000
++++ b/components/TextToSpeech.tsx	2026-12-17 13:57:28.488713736 +0000
+@@ -1,6 +1,7 @@
+ "use client";
+ 
+ import { useEffect, useRef, useState } from "react";
++import { createSupabaseClient } from "@/lib/supabaseClient";
+ 
+ const MAX_CHARS = 800;
+ 
+@@ -15,11 +16,28 @@
+   const [audioUrl, setAudioUrl] = useState("");
+   const [loading, setLoading] = useState(false);
+   const [message, setMessage] = useState("");
++  const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
+ 
+   const urlRef = useRef("");
+   const blobRef = useRef<Blob | null>(null);
+ 
+   useEffect(() => {
++    let active = true;
++    (async () => {
++      try {
++        const supabase = createSupabaseClient();
++        const { data } = await supabase.rpc("is_app_admin");
++        if (active) setIsAdmin(data === true);
++      } catch {
++        if (active) setIsAdmin(false);
++      }
++    })();
++    return () => {
++      active = false;
++    };
++  }, []);
++
++  useEffect(() => {
+     return () => {
+       if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+     };
+@@ -105,6 +123,13 @@
+ 
+   return (
+     <section className="space-y-5 rounded-2xl bg-white p-5 shadow">
++      {isAdmin === false && (
++        <p className="rounded-xl bg-amber-50 p-4 text-center text-sm leading-7 text-amber-900">
++          ድምፅ ማመንጨት ለጊዜው ለአስተዳዳሪ ብቻ ነው የሚገኘው። ድምፅ ቅረጽ እና
++          የሌሎችን ቅጂ አረጋግጥ፤ ድምፅ ማመንጨቱ ወደፊት ይከፈታል።
++        </p>
++      )}
++
+       <div>
+         <label
+           htmlFor="amharic-text"
+@@ -157,7 +182,7 @@
+       <button
+         type="button"
+         onClick={generateSpeech}
+-        disabled={loading || !text.trim()}
++        disabled={loading || !text.trim() || isAdmin !== true}
+         className="w-full rounded-xl bg-teal-700 px-5 py-4 font-bold text-white disabled:opacity-50"
+       >
+         {loading ? "ድምፅ በማዘጋጀት ላይ..." : "🔊 ወደ ድምፅ ቀይር"}
